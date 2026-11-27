@@ -51,6 +51,10 @@ type Store struct {
 	lru       *list.List // front is the most recently used
 
 	generations atomic.Uint64 // numbers vary indexes
+	evictions   uint64        // under mu
+
+	statsMu sync.Mutex
+	counts  map[string]Counts // by upstream
 }
 
 type item struct {
@@ -67,6 +71,7 @@ func NewStore(maxBytes, maxObjectBytes int64) *Store {
 		maxObject: min(maxObjectBytes, maxBytes),
 		items:     make(map[string]*list.Element),
 		lru:       list.New(),
+		counts:    make(map[string]Counts),
 	}
 }
 
@@ -95,6 +100,7 @@ func (s *Store) put(key string, e *entry) bool {
 	s.used += size
 	for s.used > s.max { // ends before reaching the new item: size <= maxObject <= max
 		s.remove(s.lru.Back())
+		s.evictions++
 	}
 	return true
 }

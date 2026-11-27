@@ -48,7 +48,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if store {
 			reason = "request"
 		}
-		h.fetch(w, r, key, reason, store, nil, nil)
+		h.count(h.fetch(w, r, key, reason, store, nil, nil))
 		return
 	}
 
@@ -60,7 +60,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Its last response could not be stored: waiting on another request is no use.
 	if reason == uncacheable {
-		h.fetch(w, r, key, reason, store, nil, nil)
+		h.count(h.fetch(w, r, key, reason, store, nil, nil))
 		return
 	}
 
@@ -68,8 +68,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f, leader := h.flights.join(key)
 	if !leader {
 		f.wait(r.Context())
+		h.count("coalesced")
 		if served, stale, reason = h.serveFresh(w, r, key); !served {
-			h.fetch(w, r, key, reason, store, stale, nil)
+			h.count(h.fetch(w, r, key, reason, store, stale, nil))
 		}
 		return
 	}
@@ -77,7 +78,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 4. Fetch it ourselves; requests that arrive meanwhile wait for us.
 	release := func() { h.flights.release(key, f) }
 	defer release() // after fetch has stored the response, and also if the upstream aborts
-	h.fetch(w, r, key, reason, store, stale, release)
+	h.count(h.fetch(w, r, key, reason, store, stale, release))
+}
+
+// count adds one to this upstream's outcome in the store's stats.
+func (h *Handler) count(outcome string) {
+	h.store.count(h.upstream, outcome)
 }
 
 // serveFresh answers from the store if it holds a fresh copy for r, or a stale
@@ -88,7 +94,9 @@ func (h *Handler) serveFresh(w http.ResponseWriter, r *http.Request, key string)
 	e, reason := h.lookup(key, r, now)
 	switch {
 	case reason == "":
+		h.count("hit")
 	case reason == "stale" && e.staleFor(now) < whileRevalidate(e.header):
+		h.count("stale-while-revalidate")
 		h.refreshInBackground(r, key, e)
 	default:
 		return false, e, reason
@@ -114,6 +122,7 @@ func (h *Handler) refreshInBackground(r *http.Request, key string, stale *entry)
 	go func() {
 		defer h.flights.release(key, f)
 		h.fetch(discard{make(http.Header)}, bg, key, "stale", true, stale, nil)
+		h.count("refresh")
 	}()
 }
 
@@ -128,8 +137,8 @@ func (discard) WriteHeader(int)             {}
 // a copy, and stores it if it may. With a stale copy that has validators it asks
 // only whether that copy changed, and the copy answers the client instead when
 // the upstream says it has not, or fails while the copy may cover for it.
-// onGiveUp is told once nothing will be stored.
-func (h *Handler) fetch(w http.ResponseWriter, r *http.Request, key, reason string, store bool, stale *entry, onGiveUp func()) {
+// onGiveUp is told once nothing will be stored. It returns the outcome to count.
+func (h *Handler) fetch(w http.ResponseWriter, r *http.Request, key, reason string, store bool, stale *entry, onGiveUp func()) (outcome string) {
 	now := h.now() // before forwarding: an Age counted from here never under-reports
 	c := &capture{ResponseWriter: w, cacheStatus: name + "; fwd=" + reason, limit: h.store.maxObject, onGiveUp: onGiveUp}
 	if store {
@@ -152,10 +161,10 @@ func (h *Handler) fetch(w http.ResponseWriter, r *http.Request, key, reason stri
 	if c.stoodIn {
 		if c.code == http.StatusNotModified {
 			h.refresh(w, r, key, stale, c.header, now)
-		} else {
-			writeEntry(w, r, stale, now, fmt.Sprintf("%s; fwd=stale; fwd-status=%d", name, c.code))
+			return "revalidated"
 		}
-		return
+		writeEntry(w, r, stale, now, fmt.Sprintf("%s; fwd=stale; fwd-status=%d", name, c.code))
+		return "stale-if-error"
 	}
 	c.implicitHeader() // a handler that wrote nothing still sent a response
 
@@ -164,10 +173,15 @@ func (h *Handler) fetch(w http.ResponseWriter, r *http.Request, key, reason stri
 	}
 	if e := c.entry(now, r.Header); e != nil {
 		h.put(key, e)
+		h.count("stored")
 	} else if c.refused && cacheableStatus[c.code] {
 		// It could have been stored, but its headers forbid it: remember that.
 		h.put(key, &entry{uncacheable: true, storedAt: now, vary: varyValues(varyNames(c.header), r.Header)})
 	}
+	if reason == uncacheable {
+		return "uncacheable"
+	}
+	return reason
 }
 
 // refresh serves stale as the 304 that revalidated it describes it, and keeps it

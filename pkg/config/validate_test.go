@@ -95,6 +95,13 @@ func TestValidateErrors(t *testing.T) {
 			`upstream "api": dns_refresh must be at least 1s`},
 		{"h2c with an https endpoint", func(c *config.Config) { c.Upstreams[1].H2C = true },
 			`upstream "api-v1": h2c: endpoint 1 is https; h2c is for http:// endpoints`},
+		{"admin address without port", func(c *config.Config) { c.Admin = &config.Admin{Address: "9901"} }, `admin: address "9901"`},
+		{"admin on a public address", func(c *config.Config) { c.Admin = &config.Admin{Address: "0.0.0.0:9901"} },
+			`admin: address must be loopback`},
+		{"admin on a listener's address", func(c *config.Config) {
+			listener(c).Address = "127.0.0.1:9901"
+			c.Admin = &config.Admin{Address: "127.0.0.1:9901"}
+		}, `admin: address "127.0.0.1:9901" already used by listener "public"`},
 		{"hook without name", func(c *config.Config) { listener(c).Hooks = []config.Hook{{}} }, `listener "public": hook 0: empty name`},
 		{"hook listed twice", func(c *config.Config) { listener(c).Hooks = []config.Hook{{Name: "x"}, {Name: "x"}} }, `listener "public": hook 1: "x" listed twice`},
 

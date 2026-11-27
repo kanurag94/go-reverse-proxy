@@ -38,6 +38,11 @@ func (c *Config) Validate() error {
 		names[l.Name] = true
 		addrs[l.Address] = l.Name
 	}
+	if c.Admin != nil {
+		if err := checkAdmin(*c.Admin, addrs); err != nil {
+			return fmt.Errorf("admin: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -112,6 +117,20 @@ func checkTimeouts(t Timeouts) error {
 		return errors.New("connect must not be negative")
 	case t.ResponseHeader < 0:
 		return errors.New("response_header must not be negative")
+	}
+	return nil
+}
+
+// checkAdmin keeps the admin endpoints on loopback: its stats name every host and upstream.
+func checkAdmin(a Admin, listeners map[string]string) error {
+	if _, _, err := net.SplitHostPort(a.Address); err != nil {
+		return fmt.Errorf("address %q: %w", a.Address, err)
+	}
+	if !loopback(a.Address) {
+		return errors.New("address must be loopback")
+	}
+	if l, ok := listeners[a.Address]; ok {
+		return fmt.Errorf("address %q already used by listener %q", a.Address, l)
 	}
 	return nil
 }

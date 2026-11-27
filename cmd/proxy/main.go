@@ -64,7 +64,7 @@ func run(ctx context.Context, path string) error {
 	defer stopWatch()
 
 	var servers []*http.Server
-	errs := make(chan error, 2*len(cfg.Listeners))
+	errs := make(chan error, 2*len(cfg.Listeners)+1)
 	for _, l := range cfg.Listeners {
 		h, err := live.Handler(l.Name)
 		if err != nil {
@@ -84,6 +84,16 @@ func run(ctx context.Context, path string) error {
 		for _, s := range sockets {
 			go func() { errs <- fmt.Errorf("listener %s: %w", l.Name, srv.Serve(s)) }()
 		}
+	}
+	if cfg.Admin != nil {
+		srv := &http.Server{Handler: adminHandler(store), ReadHeaderTimeout: 10 * time.Second}
+		ln, err := net.Listen("tcp", cfg.Admin.Address)
+		if err != nil {
+			return fmt.Errorf("admin: %w", err)
+		}
+		servers = append(servers, srv)
+		slog.Info("admin listening", "address", ln.Addr().String())
+		go func() { errs <- fmt.Errorf("admin: %w", srv.Serve(ln)) }()
 	}
 	select {
 	case err := <-errs:

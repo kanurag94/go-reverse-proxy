@@ -16,9 +16,16 @@ import (
 
 // Config is the whole configuration; Validate checks it.
 type Config struct {
+	Admin     *Admin     `json:"admin"`
 	Cache     *Cache     `json:"cache"`
 	Listeners []Listener `json:"listeners"`
 	Upstreams []Upstream `json:"upstreams"`
+}
+
+// Admin serves the proxy's own endpoints, such as GET /stats, on a loopback
+// address. It is read once at start: a reload does not move it.
+type Admin struct {
+	Address string `json:"address"`
 }
 
 // Cache sizes the one response store that all cached upstreams share, in bytes.
