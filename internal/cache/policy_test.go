@@ -88,42 +88,48 @@ func TestFreshFor(t *testing.T) {
 		status int
 		res    http.Header
 		want   time.Duration
+		store  bool
 	}{
-		{"max-age", nil, 200, hdr("Cache-Control", "max-age=60"), 60 * time.Second},
-		{"s-maxage wins", nil, 200, hdr("Cache-Control", "max-age=60, s-maxage=30"), 30 * time.Second},
-		{"expires minus date", nil, 200, hdr("Expires", in2m, "Date", date), 2 * time.Minute},
-		{"expires without date", nil, 200, hdr("Expires", in2m), 2 * time.Minute},
-		{"max-age beats expires", nil, 200, hdr("Cache-Control", "max-age=10", "Expires", in2m), 10 * time.Second},
-		{"age is subtracted", nil, 200, hdr("Cache-Control", "max-age=60", "Age", "20"), 40 * time.Second},
-		{"already stale", nil, 200, hdr("Cache-Control", "max-age=60", "Age", "70"), 0},
-		{"max-age=0", nil, 200, hdr("Cache-Control", "max-age=0"), 0},
-		{"huge max-age is capped", nil, 200, hdr("Cache-Control", "max-age=99999999999"), 2147483648 * time.Second},
-		{"invalid max-age", nil, 200, hdr("Cache-Control", "max-age=soon"), 0},
-		{"negative max-age", nil, 200, hdr("Cache-Control", "max-age=-1"), 0},
-		{"invalid expires", nil, 200, hdr("Expires", "0"), 0},
-		{"no explicit lifetime", nil, 200, hdr("Last-Modified", date), 0},
+		{"max-age", nil, 200, hdr("Cache-Control", "max-age=60"), 60 * time.Second, true},
+		{"s-maxage wins", nil, 200, hdr("Cache-Control", "max-age=60, s-maxage=30"), 30 * time.Second, true},
+		{"expires minus date", nil, 200, hdr("Expires", in2m, "Date", date), 2 * time.Minute, true},
+		{"expires without date", nil, 200, hdr("Expires", in2m), 2 * time.Minute, true},
+		{"max-age beats expires", nil, 200, hdr("Cache-Control", "max-age=10", "Expires", in2m), 10 * time.Second, true},
+		{"age is subtracted", nil, 200, hdr("Cache-Control", "max-age=60", "Age", "20"), 40 * time.Second, true},
+		{"already stale", nil, 200, hdr("Cache-Control", "max-age=60", "Age", "70"), 0, false},
+		{"max-age=0", nil, 200, hdr("Cache-Control", "max-age=0"), 0, false},
+		{"huge max-age is capped", nil, 200, hdr("Cache-Control", "max-age=99999999999"), 2147483648 * time.Second, true},
+		{"invalid max-age", nil, 200, hdr("Cache-Control", "max-age=soon"), 0, false},
+		{"negative max-age", nil, 200, hdr("Cache-Control", "max-age=-1"), 0, false},
+		{"invalid expires", nil, 200, hdr("Expires", "0"), 0, false},
+		{"no explicit lifetime", nil, 200, hdr("Last-Modified", date), 0, true},
+		{"no-cache with etag", nil, 200, hdr("Cache-Control", "no-cache", "ETag", `"v1"`), 0, true},
+		{"max-age=0 with etag", nil, 200, hdr("Cache-Control", "max-age=0", "ETag", `"v1"`), 0, true},
+		{"already stale with etag", nil, 200, hdr("Cache-Control", "max-age=60", "Age", "70", "ETag", `"v1"`), 0, true},
+		{"no-store with etag", nil, 200, hdr("Cache-Control", "no-store", "ETag", `"v1"`), 0, false},
+		{"private with etag", nil, 200, hdr("Cache-Control", "private", "ETag", `"v1"`), 0, false},
 
-		{"no-store", nil, 200, hdr("Cache-Control", "no-store, max-age=60"), 0},
-		{"private", nil, 200, hdr("Cache-Control", "private, max-age=60"), 0},
-		{"private with fields", nil, 200, hdr("Cache-Control", `private="X-User", max-age=60`), 0},
-		{"no-cache", nil, 200, hdr("Cache-Control", "no-cache, max-age=60"), 0},
-		{"set-cookie", nil, 200, hdr("Cache-Control", "max-age=60", "Set-Cookie", "id=1"), 0},
-		{"vary star", nil, 200, hdr("Cache-Control", "max-age=60", "Vary", "*"), 0},
-		{"vary header", nil, 200, hdr("Cache-Control", "max-age=60", "Vary", "Accept-Encoding"), 60 * time.Second},
-		{"trailers", nil, 200, hdr("Cache-Control", "max-age=60", "Trailer", "X-Checksum"), 0},
+		{"no-store", nil, 200, hdr("Cache-Control", "no-store, max-age=60"), 0, false},
+		{"private", nil, 200, hdr("Cache-Control", "private, max-age=60"), 0, false},
+		{"private with fields", nil, 200, hdr("Cache-Control", `private="X-User", max-age=60`), 0, false},
+		{"no-cache", nil, 200, hdr("Cache-Control", "no-cache, max-age=60"), 0, false},
+		{"set-cookie", nil, 200, hdr("Cache-Control", "max-age=60", "Set-Cookie", "id=1"), 0, false},
+		{"vary star", nil, 200, hdr("Cache-Control", "max-age=60", "Vary", "*"), 0, false},
+		{"vary header", nil, 200, hdr("Cache-Control", "max-age=60", "Vary", "Accept-Encoding"), 60 * time.Second, true},
+		{"trailers", nil, 200, hdr("Cache-Control", "max-age=60", "Trailer", "X-Checksum"), 0, false},
 
-		{"404 is cacheable", nil, 404, hdr("Cache-Control", "max-age=60"), 60 * time.Second},
-		{"500 is not", nil, 500, hdr("Cache-Control", "max-age=60"), 0},
-		{"206 is not", nil, 206, hdr("Cache-Control", "max-age=60"), 0},
+		{"404 is cacheable", nil, 404, hdr("Cache-Control", "max-age=60"), 60 * time.Second, true},
+		{"500 is not", nil, 500, hdr("Cache-Control", "max-age=60"), 0, false},
+		{"206 is not", nil, 206, hdr("Cache-Control", "max-age=60"), 0, false},
 
-		{"authorization", auth, 200, hdr("Cache-Control", "max-age=60"), 0},
-		{"authorization + public", auth, 200, hdr("Cache-Control", "public, max-age=60"), 60 * time.Second},
-		{"authorization + s-maxage", auth, 200, hdr("Cache-Control", "s-maxage=10"), 10 * time.Second},
-		{"authorization + must-revalidate", auth, 200, hdr("Cache-Control", "must-revalidate, max-age=60"), 60 * time.Second},
-		{"cookie", hdr("Cookie", "session=1"), 200, hdr("Cache-Control", "max-age=60"), 0},
-		{"configured x-api-key", apiKey, 200, hdr("Cache-Control", "max-age=60"), 0},
-		{"x-api-key + public", apiKey, 200, hdr("Cache-Control", "public, max-age=60"), 60 * time.Second},
-		{"unconfigured header is no credential", hdr("X-Trace", "1"), 200, hdr("Cache-Control", "max-age=60"), 60 * time.Second},
+		{"authorization", auth, 200, hdr("Cache-Control", "max-age=60"), 0, false},
+		{"authorization + public", auth, 200, hdr("Cache-Control", "public, max-age=60"), 60 * time.Second, true},
+		{"authorization + s-maxage", auth, 200, hdr("Cache-Control", "s-maxage=10"), 10 * time.Second, true},
+		{"authorization + must-revalidate", auth, 200, hdr("Cache-Control", "must-revalidate, max-age=60"), 60 * time.Second, true},
+		{"cookie", hdr("Cookie", "session=1"), 200, hdr("Cache-Control", "max-age=60"), 0, false},
+		{"configured x-api-key", apiKey, 200, hdr("Cache-Control", "max-age=60"), 0, false},
+		{"x-api-key + public", apiKey, 200, hdr("Cache-Control", "public, max-age=60"), 60 * time.Second, true},
+		{"unconfigured header is no credential", hdr("X-Trace", "1"), 200, hdr("Cache-Control", "max-age=60"), 60 * time.Second, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -131,8 +137,8 @@ func TestFreshFor(t *testing.T) {
 			if req == nil {
 				req = http.Header{}
 			}
-			if got := p.freshFor(req, tt.status, tt.res, now); got != tt.want {
-				t.Errorf("freshFor = %v, want %v", got, tt.want)
+			if got, store := p.freshFor(req, tt.status, tt.res, now); got != tt.want || store != tt.store {
+				t.Errorf("freshFor = %v, %v; want %v, %v", got, store, tt.want, tt.store)
 			}
 		})
 	}

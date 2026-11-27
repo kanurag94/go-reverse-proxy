@@ -13,8 +13,8 @@ import (
 type capture struct {
 	http.ResponseWriter
 	cacheStatus string
-	freshness   func(code int, h http.Header) time.Duration // nil: never store
-	onGiveUp    func()                                      // called once the response cannot be stored
+	freshness   func(code int, h http.Header) (time.Duration, bool) // nil: never store
+	onGiveUp    func()                                              // called once the response cannot be stored
 	limit       int64
 
 	// While a stale copy may answer the client instead, pending holds the
@@ -27,7 +27,8 @@ type capture struct {
 
 	code    int
 	header  http.Header   // the response headers before ours were added
-	fresh   time.Duration // 0 once the response cannot be stored
+	fresh   time.Duration // how long the copy stays fresh
+	keep    bool          // false once the response cannot be stored
 	refused bool          // its own headers said it may not be stored
 	body    bytes.Buffer
 }
@@ -56,10 +57,10 @@ func (c *capture) WriteHeader(code int) {
 		c.code = code
 		c.header = c.Header().Clone()
 		if c.freshness != nil {
-			c.fresh = c.freshness(code, c.header)
-			c.refused = c.fresh <= 0
+			c.fresh, c.keep = c.freshness(code, c.header)
+			c.refused = !c.keep
 		}
-		if c.fresh <= 0 {
+		if !c.keep {
 			c.giveUp()
 		}
 		c.Header().Add("Cache-Status", c.cacheStatus)
@@ -80,7 +81,7 @@ func (c *capture) Write(b []byte) (int, error) {
 		return len(b), nil // the stale copy answers; nothing of this reaches the client
 	}
 	n, err := c.ResponseWriter.Write(b)
-	if c.fresh > 0 {
+	if c.keep {
 		if err != nil || int64(c.body.Len()+n) > c.limit {
 			c.giveUp() // the client did not get it all, or it is too big
 		} else {
@@ -92,7 +93,7 @@ func (c *capture) Write(b []byte) (int, error) {
 
 // giveUp drops the copy for good and tells anyone waiting on this response.
 func (c *capture) giveUp() {
-	c.fresh, c.body = 0, bytes.Buffer{}
+	c.keep, c.body = false, bytes.Buffer{}
 	if c.onGiveUp != nil {
 		c.onGiveUp()
 	}
@@ -112,7 +113,7 @@ func (c *capture) Unwrap() http.ResponseWriter { return c.ResponseWriter }
 // entry returns the captured response ready to store, or nil if it must not be.
 // req is the request it answered, whose Vary values the entry keeps.
 func (c *capture) entry(now time.Time, req http.Header) *entry {
-	if c.fresh <= 0 || !lengthMatches(c.header, c.body.Len()) {
+	if !c.keep || !lengthMatches(c.header, c.body.Len()) {
 		return nil
 	}
 	return &entry{

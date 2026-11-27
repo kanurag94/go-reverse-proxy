@@ -96,7 +96,7 @@ func ifError(h http.Header) time.Duration {
 // overrule (RFC 9111 §4.2.4; s-maxage implies proxy-revalidate).
 func staleWindow(h http.Header, directive string) time.Duration {
 	cc := parseCacheControl(h["Cache-Control"])
-	if has(cc, "must-revalidate", "proxy-revalidate", "s-maxage") {
+	if has(cc, "no-cache", "must-revalidate", "proxy-revalidate", "s-maxage") {
 		return 0
 	}
 	return deltaSeconds(cc[directive])
@@ -111,18 +111,29 @@ func failed(code int) bool {
 	return false
 }
 
-// freshFor returns how long the response stays fresh; zero means do not store it.
-func (p policy) freshFor(req http.Header, status int, h http.Header, now time.Time) time.Duration {
+// freshFor returns how long the response stays fresh, and whether it may be
+// stored at all. One without a lifetime may still be stored if it has a
+// validator: it is stale at once, so every use asks the upstream first.
+func (p policy) freshFor(req http.Header, status int, h http.Header, now time.Time) (time.Duration, bool) {
 	cc := parseCacheControl(h["Cache-Control"])
-	if !cacheableStatus[status] || has(cc, "no-store", "private", "no-cache") ||
+	if !cacheableStatus[status] || has(cc, "no-store", "private") ||
 		len(h["Set-Cookie"]) > 0 || len(h["Trailer"]) > 0 || slices.Contains(varyNames(h), "*") {
-		return 0
+		return 0, false
 	}
 	identified := slices.ContainsFunc(p.privateHeaders, func(k string) bool { _, ok := req[k]; return ok })
 	if identified && !has(cc, "public", "s-maxage", "must-revalidate") {
-		return 0 // RFC 9111 §3.5: never share one user's response with another
+		return 0, false // RFC 9111 §3.5: never share one user's response with another
 	}
-	return max(lifetime(cc, h, now)-initialAge(h), 0)
+	if has(cc, "no-cache") {
+		return 0, hasValidator(h) // RFC 9111 §5.2.2.4: never used without asking
+	}
+	fresh := max(lifetime(cc, h, now)-initialAge(h), 0)
+	return fresh, fresh > 0 || hasValidator(h)
+}
+
+// hasValidator reports whether a response with header h can be revalidated.
+func hasValidator(h http.Header) bool {
+	return h.Get("ETag") != "" || h.Get("Last-Modified") != ""
 }
 
 func lifetime(cc map[string]string, h http.Header, now time.Time) time.Duration {

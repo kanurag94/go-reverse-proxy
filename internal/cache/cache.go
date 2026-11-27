@@ -133,7 +133,7 @@ func (h *Handler) fetch(w http.ResponseWriter, r *http.Request, key, reason stri
 	now := h.now() // before forwarding: an Age counted from here never under-reports
 	c := &capture{ResponseWriter: w, cacheStatus: name + "; fwd=" + reason, limit: h.store.maxObject, onGiveUp: onGiveUp}
 	if store {
-		c.freshness = func(code int, hdr http.Header) time.Duration {
+		c.freshness = func(code int, hdr http.Header) (time.Duration, bool) {
 			return h.policy.freshFor(r.Header, code, hdr, now)
 		}
 	}
@@ -174,8 +174,9 @@ func (h *Handler) fetch(w http.ResponseWriter, r *http.Request, key, reason stri
 // for as long as that 304 allows (RFC 9111 §4.3.4).
 func (h *Handler) refresh(w http.ResponseWriter, r *http.Request, key string, stale *entry, notModified http.Header, now time.Time) {
 	e := stale.updated(notModified, now)
-	e.freshFor = h.policy.freshFor(r.Header, e.status, e.header, now)
-	if e.freshFor > 0 {
+	var keep bool
+	e.freshFor, keep = h.policy.freshFor(r.Header, e.status, e.header, now)
+	if keep {
 		h.put(key, e)
 	} else {
 		h.drop(key, r.Header)
