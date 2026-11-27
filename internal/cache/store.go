@@ -7,9 +7,12 @@ import (
 	"time"
 )
 
-// entry is one stored response. It is never modified after put, so a hit can
-// read it without holding the store's lock.
+// entry is one stored response, or only a mark that the last response for its
+// key could not be stored. It is never modified after put, so a hit can read it
+// without holding the store's lock.
 type entry struct {
+	uncacheable bool // a mark: nothing else is set but storedAt
+
 	status     int
 	header     http.Header
 	body       []byte

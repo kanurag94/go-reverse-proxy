@@ -25,10 +25,11 @@ type capture struct {
 	standsIn func(code int) bool
 	stoodIn  bool
 
-	code   int
-	header http.Header   // the response headers before ours were added
-	fresh  time.Duration // 0 once the response cannot be stored
-	body   bytes.Buffer
+	code    int
+	header  http.Header   // the response headers before ours were added
+	fresh   time.Duration // 0 once the response cannot be stored
+	refused bool          // its own headers said it may not be stored
+	body    bytes.Buffer
 }
 
 func (c *capture) Header() http.Header {
@@ -56,6 +57,7 @@ func (c *capture) WriteHeader(code int) {
 		c.header = c.Header().Clone()
 		if c.freshness != nil {
 			c.fresh = c.freshness(code, c.header)
+			c.refused = c.fresh <= 0
 		}
 		if c.fresh <= 0 {
 			c.giveUp()

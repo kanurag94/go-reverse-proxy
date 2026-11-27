@@ -13,6 +13,12 @@ import (
 
 const name = "go-reverse-proxy" // our identifier in Cache-Status (RFC 9211)
 
+// uncacheableFor is how long a URL whose response could not be stored is fetched
+// without waiting on other requests for it, as Varnish's hit-for-miss does.
+const uncacheableFor = 2 * time.Minute
+
+const uncacheable = "uri-miss; detail=uncacheable" // the Cache-Status reason while the mark lasts
+
 // Handler serves cached responses for one upstream, and fetches through next otherwise.
 type Handler struct {
 	next     http.Handler
@@ -50,7 +56,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Another request is already fetching it: wait for that, then look again.
+	// 2. Its last response could not be stored: waiting on another request is no use.
+	if reason == uncacheable {
+		h.fetch(w, r, key, reason, store, nil, nil)
+		return
+	}
+
+	// 3. Another request is already fetching it: wait for that, then look again.
 	f, leader := h.flights.join(key)
 	if !leader {
 		f.wait(r.Context())
@@ -60,7 +72,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. Fetch it ourselves; requests that arrive meanwhile wait for us.
+	// 4. Fetch it ourselves; requests that arrive meanwhile wait for us.
 	release := func() { h.flights.release(key, f) }
 	defer release() // after fetch has stored the response, and also if the upstream aborts
 	h.fetch(w, r, key, reason, store, stale, release)
@@ -150,6 +162,9 @@ func (h *Handler) fetch(w http.ResponseWriter, r *http.Request, key, reason stri
 	}
 	if e := c.entry(now, r.Header); e != nil {
 		h.store.put(key, e)
+	} else if c.refused && cacheableStatus[c.code] {
+		// It could have been stored, but its headers forbid it: remember that.
+		h.store.put(key, &entry{uncacheable: true, storedAt: now})
 	}
 }
 
@@ -199,6 +214,10 @@ func (h *Handler) lookup(key string, r *http.Request, now time.Time) (*entry, st
 	e := h.store.get(key)
 	switch {
 	case e == nil:
+		return nil, "uri-miss"
+	case e.uncacheable && now.Sub(e.storedAt) < uncacheableFor:
+		return nil, uncacheable
+	case e.uncacheable:
 		return nil, "uri-miss"
 	case !e.matches(r.Header):
 		return nil, "vary-miss"
