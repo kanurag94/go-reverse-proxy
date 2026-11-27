@@ -5,9 +5,11 @@ package cache
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -103,7 +105,7 @@ func (h *Handler) refreshInBackground(r *http.Request, key string, stale *entry)
 	if !started {
 		return
 	}
-	if h.store.get(key) != stale { // refreshed between our lookup and now
+	if e, _ := h.find(key, r.Header); e != stale { // refreshed between our lookup and now
 		h.flights.release(key, f)
 		return
 	}
@@ -161,10 +163,10 @@ func (h *Handler) fetch(w http.ResponseWriter, r *http.Request, key, reason stri
 		h.store.delete(key) // RFC 9111 §4.4: a successful unsafe request may have changed the resource
 	}
 	if e := c.entry(now, r.Header); e != nil {
-		h.store.put(key, e)
+		h.put(key, e)
 	} else if c.refused && cacheableStatus[c.code] {
 		// It could have been stored, but its headers forbid it: remember that.
-		h.store.put(key, &entry{uncacheable: true, storedAt: now})
+		h.put(key, &entry{uncacheable: true, storedAt: now, vary: varyValues(varyNames(c.header), r.Header)})
 	}
 }
 
@@ -174,9 +176,9 @@ func (h *Handler) refresh(w http.ResponseWriter, r *http.Request, key string, st
 	e := stale.updated(notModified, now)
 	e.freshFor = h.policy.freshFor(r.Header, e.status, e.header, now)
 	if e.freshFor > 0 {
-		h.store.put(key, e)
+		h.put(key, e)
 	} else {
-		h.store.delete(key)
+		h.drop(key, r.Header)
 	}
 	writeEntry(w, r, e, now, name+"; fwd=stale; fwd-status=304")
 }
@@ -202,6 +204,52 @@ func conditional(r *http.Request, e *entry) *http.Request {
 	return c
 }
 
+// put stores e for key. A response that varies is stored as its variant of key,
+// found through an index at key naming the request headers it varies on.
+func (h *Handler) put(key string, e *entry) {
+	if len(e.vary) == 0 {
+		h.store.put(key, e)
+		return
+	}
+	names := slices.Sorted(maps.Keys(e.vary))
+	index := h.store.get(key)
+	if index == nil || !slices.Equal(index.varyOn, names) {
+		index = &entry{varyOn: names, generation: h.store.generations.Add(1)}
+		h.store.put(key, index)
+	}
+	h.store.put(variantKey(key, index, e.vary), e)
+}
+
+// find returns the entry stored for a request with header req under key,
+// following key's index to the request's variant when its responses vary.
+func (h *Handler) find(key string, req http.Header) (e *entry, varies bool) {
+	e = h.store.get(key)
+	if e == nil || e.varyOn == nil {
+		return e, false
+	}
+	return h.store.get(variantKey(key, e, varyValues(e.varyOn, req))), true
+}
+
+// drop removes what is stored for a request with header req under key.
+func (h *Handler) drop(key string, req http.Header) {
+	if index := h.store.get(key); index != nil && index.varyOn != nil {
+		key = variantKey(key, index, varyValues(index.varyOn, req))
+	}
+	h.store.delete(key)
+}
+
+// variantKey names key's variant for the request values in vary. The index's
+// generation is part of it: once an index is gone, its variants are never found
+// again, even by a new index for the same headers.
+func variantKey(key string, index *entry, vary http.Header) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n%d", key, index.generation)
+	for _, name := range slices.Sorted(maps.Keys(vary)) {
+		fmt.Fprintf(&b, "\n%s=%q", name, vary[name])
+	}
+	return b.String()
+}
+
 // key names a response by upstream, so a reload that moves a route never serves
 // another upstream's content, and by host, since one upstream can serve several.
 func (h *Handler) key(r *http.Request) string {
@@ -211,16 +259,16 @@ func (h *Handler) key(r *http.Request) string {
 // lookup returns the entry stored for r and, unless it is fresh, the Cache-Status
 // reason not to serve it: a stale entry is returned, to revalidate.
 func (h *Handler) lookup(key string, r *http.Request, now time.Time) (*entry, string) {
-	e := h.store.get(key)
+	e, varies := h.find(key, r.Header)
 	switch {
+	case e == nil && varies:
+		return nil, "vary-miss"
 	case e == nil:
 		return nil, "uri-miss"
 	case e.uncacheable && now.Sub(e.storedAt) < uncacheableFor:
 		return nil, uncacheable
 	case e.uncacheable:
 		return nil, "uri-miss"
-	case !e.matches(r.Header):
-		return nil, "vary-miss"
 	case now.Sub(e.storedAt) >= e.freshFor:
 		return e, "stale"
 	}
@@ -246,17 +294,6 @@ func (e *entry) updated(h http.Header, now time.Time) *entry {
 	}
 	u.storedAt, u.initialAge = now, initialAge(h)
 	return &u
-}
-
-// matches reports whether req sends the same values as the request this entry
-// answered, for every header the response said it varies on.
-func (e *entry) matches(req http.Header) bool {
-	for name, want := range e.vary {
-		if !slices.Equal(req[name], want) {
-			return false
-		}
-	}
-	return true
 }
 
 // varyValues records the request's values of the headers named in Vary.

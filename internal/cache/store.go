@@ -4,14 +4,17 @@ import (
 	"container/list"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// entry is one stored response, or only a mark that the last response for its
-// key could not be stored. It is never modified after put, so a hit can read it
-// without holding the store's lock.
+// entry is one stored response; or only a mark that the last response for its
+// key could not be stored; or an index saying its key's responses vary. It is
+// never modified after put, so a hit can read it without holding the store's lock.
 type entry struct {
-	uncacheable bool // a mark: nothing else is set but storedAt
+	uncacheable bool     // a mark: only storedAt and vary are set
+	varyOn      []string // an index: the request headers its key's responses vary on
+	generation  uint64   // an index: names its variants, unique in the store
 
 	status     int
 	header     http.Header
@@ -46,6 +49,8 @@ type Store struct {
 	used      int64
 	items     map[string]*list.Element
 	lru       *list.List // front is the most recently used
+
+	generations atomic.Uint64 // numbers vary indexes
 }
 
 type item struct {
