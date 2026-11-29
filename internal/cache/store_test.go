@@ -152,3 +152,19 @@ func TestEntrySizeCountsVariantKeys(t *testing.T) {
 		t.Errorf("size = %d, want %d", got, want)
 	}
 }
+
+func TestStoreResizeEvictsToFit(t *testing.T) {
+	s := NewStore(1000, 1000)
+	set(s, "a", stored(strings.Repeat("a", 300)))
+	set(s, "b", stored(strings.Repeat("b", 300)))
+	s.Resize(400, 100)
+	if s.get("a") != nil || s.get("b") == nil || s.used > 400 {
+		t.Errorf("after shrinking: a present %v, b present %v, used %d; want only b", s.get("a") != nil, s.get("b") != nil, s.used)
+	}
+	if got := s.objectLimit(); got != 100 {
+		t.Errorf("objectLimit = %d, want 100", got)
+	}
+	if got := s.Stats().Evictions; got != 1 {
+		t.Errorf("evictions = %d, want 1", got)
+	}
+}

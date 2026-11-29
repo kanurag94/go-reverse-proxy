@@ -377,3 +377,13 @@ func TestCaptureUnwraps(t *testing.T) {
 		t.Errorf("SetWriteDeadline through the cache: err %v, reached writer %v", err, dw.set)
 	}
 }
+
+func TestKeyIgnoresHostCaseAndTrailingDot(t *testing.T) {
+	h, _, calls := setup(t, cacheable("x"))
+	do(h, http.MethodGet, "http://Example.COM./p")
+	do(h, http.MethodGet, "http://example.com/p")
+	do(h, http.MethodGet, "http://example.com:8080/p")
+	if calls.Load() != 2 {
+		t.Errorf("upstream called %d times, want 2 (one per port)", calls.Load())
+	}
+}

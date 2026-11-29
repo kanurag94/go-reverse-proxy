@@ -5,9 +5,11 @@ package cache
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -91,7 +93,18 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) outcome {
 // never serves another upstream's responses, and the host because one upstream
 // can serve several hosts.
 func (h *Handler) key(r *http.Request) string {
-	return h.upstream + " " + r.Host + r.URL.RequestURI()
+	return h.upstream + " " + keyHost(r.Host) + r.URL.RequestURI()
+}
+
+// keyHost returns host in lowercase and without a trailing dot, so that the
+// spellings the router treats as one host share entries. The port is kept,
+// because the upstream sees it.
+func keyHost(host string) string {
+	name, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return strings.TrimSuffix(strings.ToLower(host), ".")
+	}
+	return net.JoinHostPort(strings.TrimSuffix(strings.ToLower(name), "."), port)
 }
 
 // bypassOrRequest returns why a request that may not use the store is forwarded:

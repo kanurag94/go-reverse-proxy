@@ -32,27 +32,42 @@ const readHeaderTimeout = 10 * time.Second
 // upstream connections. It returns nil once ctx ends and the servers have
 // drained, or else the error that stopped it, joined with any error from
 // draining. Plugins must be registered with hook.Register before Run.
-func Run(ctx context.Context, path string) (err error) {
+func Run(ctx context.Context, path string) error {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return err
 	}
+	return run(ctx, cfg, path)
+}
+
+// RunConfig serves cfg as Run serves a file's config, for a program that builds
+// its config in Go. The config never changes while it runs. It returns an error
+// if cfg is invalid.
+func RunConfig(ctx context.Context, cfg *config.Config) error {
+	return run(ctx, cfg, "")
+}
+
+// run serves cfg until ctx ends or a server fails, applying changes to the file
+// at path unless path is empty. It returns what Run returns.
+func run(ctx context.Context, cfg *config.Config, path string) (err error) {
 	s, err := newServer(cfg)
 	if err != nil {
 		return err
 	}
 	defer s.live.close() // runs last, once the servers have drained
-	stopWatch, err := watch.File(path, func(content []byte) {
-		if err := s.reload(content); err != nil {
-			slog.Error("config reload rejected, keeping the current one", "path", path, "err", err)
-			return
+	if path != "" {
+		stopWatch, err := watch.File(path, func(content []byte) {
+			if err := s.reload(content); err != nil {
+				slog.Error("config reload rejected, keeping the current one", "path", path, "err", err)
+				return
+			}
+			slog.Info("config reloaded", "path", path)
+		})
+		if err != nil {
+			return err
 		}
-		slog.Info("config reloaded", "path", path)
-	})
-	if err != nil {
-		return err
+		defer stopWatch()
 	}
-	defer stopWatch()
 	defer func() { err = errors.Join(err, s.shutdown(shutdownGrace)) }()
 
 	if err := s.listen(cfg); err != nil {
@@ -71,6 +86,7 @@ func Run(ctx context.Context, path string) (err error) {
 // servers serving it.
 type server struct {
 	store   *cache.Store // one for the process, shared by every snapshot
+	admin   string       // the admin endpoint's address, or "" if none
 	live    *live
 	servers []*http.Server
 	failed  chan error // the error of the first server that stops on its own
@@ -83,7 +99,15 @@ func newServer(cfg *config.Config) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &server{store: store, live: newLive(snap), failed: make(chan error, 1)}, nil
+	return &server{store: store, admin: adminAddress(cfg), live: newLive(snap), failed: make(chan error, 1)}, nil
+}
+
+// adminAddress returns the address of cfg's admin endpoint, or "" if it has none.
+func adminAddress(cfg *config.Config) string {
+	if cfg.Admin == nil {
+		return ""
+	}
+	return cfg.Admin.Address
 }
 
 // listen opens every listener in cfg, and the admin endpoint if configured, and
@@ -145,18 +169,27 @@ func (s *server) serve(srv *http.Server, name string, sockets ...net.Listener) {
 	}
 }
 
-// reload builds the config in content and serves it in place of the current one.
-// On an error the current one keeps serving.
+// reload builds the config in content and serves it in place of the current one,
+// resizing the cache to its limits. It returns an error, and the current config
+// keeps serving, if the new one is invalid or changes the admin endpoint or a
+// listener's socket, which need a restart.
 func (s *server) reload(content []byte) error {
 	cfg, err := config.Parse(content)
 	if err != nil {
 		return err
 	}
+	if adminAddress(cfg) != s.admin {
+		return errors.New("admin changes need a restart")
+	}
 	snap, err := buildSnapshot(cfg, s.store)
 	if err != nil {
 		return err
 	}
-	return s.live.swap(snap)
+	if err := s.live.swap(snap); err != nil {
+		return err
+	}
+	s.store.Resize(cfg.CacheLimits())
+	return nil
 }
 
 // shutdown stops every server from accepting connections and waits up to grace

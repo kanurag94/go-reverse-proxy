@@ -18,14 +18,14 @@ type Config struct {
 	Upstreams []Upstream `json:"upstreams"`
 }
 
-// Admin serves the proxy's own endpoints, such as GET /stats. It is read once
-// at start, so a reload does not move it.
+// Admin serves the proxy's own endpoints, such as GET /stats. Changing it needs
+// a restart, so a reload that does is rejected.
 type Admin struct {
 	Address string `json:"address"` // host:port on a loopback interface, not used by any listener
 }
 
 // Cache sizes the one response store that all cached upstreams share. A zero
-// or omitted field takes its default.
+// or omitted field takes its default. A reload applies new sizes.
 type Cache struct {
 	MaxSize         int64 `json:"max_size"`          // total bytes of all stored responses (default 64 MiB)
 	MaxResponseSize int64 `json:"max_response_size"` // most bytes of one stored response (default 1 MiB)

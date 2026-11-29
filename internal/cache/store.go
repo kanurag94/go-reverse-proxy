@@ -78,10 +78,16 @@ func (s *Store) update(key string, change func(old *entry) *entry) {
 	}
 	s.entries[key] = s.lru.PushFront(&item{key: key, entry: e, size: size})
 	s.used += size
-	for s.used > s.max { // stops before the new item, which fits on its own
-		s.remove(s.lru.Back())
-		s.evictions++
-	}
+	s.evict() // stops before the new item, which fits on its own
+}
+
+// Resize changes the store's sizes, as NewStore takes them, and evicts the least
+// recently used entries until the rest fit.
+func (s *Store) Resize(maxBytes, maxObjectBytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.max, s.maxObject = maxBytes, min(maxObjectBytes, maxBytes)
+	s.evict()
 }
 
 // delete removes key's entry, if any.
@@ -95,7 +101,18 @@ func (s *Store) delete(key string) {
 
 // objectLimit returns the largest response body, in bytes, worth keeping a copy of.
 func (s *Store) objectLimit() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.maxObject
+}
+
+// evict removes the least recently used entries until the rest fit. The caller
+// must hold s.mu.
+func (s *Store) evict() {
+	for s.used > s.max {
+		s.remove(s.lru.Back())
+		s.evictions++
+	}
 }
 
 // remove takes el out of the store. The caller must hold s.mu.
