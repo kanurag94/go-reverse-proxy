@@ -38,14 +38,14 @@ func TestRemovesHopByHopRequestHeaders(t *testing.T) {
 	}
 	out := forward(t, in)
 
-	for _, h := range []string{"Connection", "X-Hop", "Keep-Alive", "Proxy-Connection", "Proxy-Authorization", "Te", "Trailer", "Upgrade"} {
-		if v, ok := out.Header[h]; ok {
-			t.Errorf("%s forwarded as %q", h, v)
+	for _, name := range []string{"Connection", "X-Hop", "Keep-Alive", "Proxy-Connection", "Proxy-Authorization", "Te", "Trailer", "Upgrade"} {
+		if v, ok := out.Header[name]; ok {
+			t.Errorf("%s forwarded as %q", name, v)
 		}
 	}
-	for _, h := range []string{"Authorization", "Accept"} {
-		if out.Header.Get(h) == "" {
-			t.Errorf("%s was dropped", h)
+	for _, name := range []string{"Authorization", "Accept"} {
+		if out.Header.Get(name) == "" {
+			t.Errorf("%s was dropped", name)
 		}
 	}
 	if in.Header.Get("Connection") == "" {
@@ -87,9 +87,9 @@ func TestSetsForwardedHeaders(t *testing.T) {
 		"X-Forwarded-Proto": "http",
 		"Via":               "1.1 go-reverse-proxy",
 	}
-	for h, v := range want {
-		if got := out.Header.Values(h); len(got) != 1 || got[0] != v {
-			t.Errorf("%s = %q, want [%q]", h, got, v)
+	for name, v := range want {
+		if got := out.Header.Values(name); len(got) != 1 || got[0] != v {
+			t.Errorf("%s = %q, want [%q]", name, got, v)
 		}
 	}
 }
@@ -164,10 +164,10 @@ func TestConnectionCannotRemoveOurHeaders(t *testing.T) {
 }
 
 func TestDoesNotAddUserAgent(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Got-User-Agent", r.Header.Get("User-Agent"))
 	}))
-	defer backend.Close()
+	defer upstreamServer.Close()
 
 	for _, ua := range []string{"", "curl/8.0"} {
 		in := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -175,7 +175,7 @@ func TestDoesNotAddUserAgent(t *testing.T) {
 			in.Header.Set("User-Agent", ua)
 		}
 		rec := httptest.NewRecorder()
-		proxyTo(t, backend.URL).ServeHTTP(rec, in)
+		proxyTo(t, upstreamServer.URL).ServeHTTP(rec, in)
 		if got := rec.Header().Get("Got-User-Agent"); got != ua {
 			t.Errorf("client sent %q, upstream saw %q", ua, got)
 		}
@@ -204,9 +204,9 @@ func TestRemovesHopByHopResponseHeaders(t *testing.T) {
 	rec := httptest.NewRecorder()
 	proxy.New(fixed{res}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 
-	for _, h := range []string{"Connection", "X-Hop", "Keep-Alive", "Proxy-Authenticate"} {
-		if v, ok := rec.Header()[h]; ok {
-			t.Errorf("%s reached the client as %q", h, v)
+	for _, name := range []string{"Connection", "X-Hop", "Keep-Alive", "Proxy-Authenticate"} {
+		if v, ok := rec.Header()[name]; ok {
+			t.Errorf("%s reached the client as %q", name, v)
 		}
 	}
 	if got := rec.Header().Get("Content-Type"); got != "text/plain" {

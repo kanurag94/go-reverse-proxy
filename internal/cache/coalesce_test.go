@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -200,6 +201,60 @@ func TestNoCacheRequestsDoNotWait(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Errorf("upstream called %d times, want 2: a no-cache request must not wait on another's flight", calls.Load())
 	}
+	unblock()
+	waitAll(t, &wg)
+}
+
+func TestHeadWaiterIsNotStored(t *testing.T) {
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var gets atomic.Int32
+	h, _, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Cache-Control", "max-age=60")
+			return
+		}
+		if gets.Add(1) == 1 {
+			<-release
+			w.Header().Set("Cache-Control", "no-store")
+			io.WriteString(w, "first")
+			return
+		}
+		cacheable("hello")(w, r)
+	})
+
+	var wg sync.WaitGroup
+	wg.Go(func() { do(h, http.MethodGet, "/a") })
+	eventually(t, "the GET to lead", func() bool { return flightFor(h, key) != nil })
+	wg.Go(func() { do(h, http.MethodHead, "/a") })
+	eventually(t, "the HEAD to wait", func() bool { return waiters(h, key) == 1 })
+	unblock()
+	waitAll(t, &wg)
+
+	if rec := do(h, http.MethodGet, "/a"); rec.Body.String() != "hello" {
+		t.Errorf("GET got %q; want hello, not the HEAD's empty body", rec.Body)
+	}
+}
+
+func TestOversizedCopyReleasesWaitersAtOnce(t *testing.T) {
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	h, _, calls := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		io.WriteString(w, strings.Repeat("x", 2000)) // over setup's 1 KiB limit: no copy will be stored
+		http.NewResponseController(w).Flush()
+		<-release
+	})
+
+	const n = 5
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() { do(h, http.MethodGet, "/a") })
+	}
+	eventually(t, "every request to reach the upstream while the leader still streams",
+		func() bool { return calls.Load() == n })
 	unblock()
 	waitAll(t, &wg)
 }

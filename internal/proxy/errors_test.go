@@ -46,13 +46,13 @@ func TestUpstreamErrorStatus(t *testing.T) {
 
 func TestResponseHeaderTimeoutIs504(t *testing.T) {
 	release := make(chan struct{})
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-release
 	}))
-	defer backend.Close()
+	defer upstreamServer.Close()
 	defer close(release)
 
-	u, err := url.Parse(backend.URL)
+	u, err := url.Parse(upstreamServer.URL)
 	if err != nil {
 		t.Fatal(err)
 	}

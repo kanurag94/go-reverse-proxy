@@ -1,0 +1,49 @@
+run:
+  timeout: 5m
+
+linters:
+  enable:
+    - bodyclose
+    - errorlint
+    - gocritic
+    - misspell
+    - nilerr
+    - prealloc
+    - revive
+    - unconvert
+
+linters-settings:
+  errcheck:
+    # Errors with nothing to act on: a deadline that could not be set, a write to
+    # a client that is gone, buffered writes whose Flush is checked, and copies
+    # that end when one side of a tunnel or body closes.
+    exclude-functions:
+      - (net.Conn).SetDeadline
+      - (net.Conn).SetReadDeadline
+      - (net.Conn).SetWriteDeadline
+      - (net/http.ResponseWriter).Write
+      - (*bufio.Writer).WriteString
+      - (net/http.Header).Write
+      - (*encoding/json.Encoder).Encode
+      - io.WriteString
+      - io.Copy
+  revive:
+    rules:
+      - name: blank-imports
+      - name: context-as-argument
+      - name: error-strings
+      - name: errorf
+      - name: exported
+      - name: increment-decrement
+      - name: indent-error-flow
+      - name: package-comments
+      - name: range
+      - name: receiver-naming
+      - name: redefines-builtin-id
+      - name: time-naming
+      - name: var-naming
+
+issues:
+  exclude-rules:
+    - path: _test\.go
+      linters: [errcheck, prealloc, unparam, bodyclose, errorlint]

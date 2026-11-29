@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"context"
@@ -13,8 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kanurag94/go-reverse-proxy/internal/cache"
-	"github.com/kanurag94/go-reverse-proxy/internal/router"
 	"github.com/kanurag94/go-reverse-proxy/pkg/config"
 	"github.com/kanurag94/go-reverse-proxy/pkg/hook"
 )
@@ -31,21 +29,22 @@ func configFor(endpoint string) string {
 	 "upstreams": [{"name": "up", "endpoints": ["` + endpoint + `"]}]}`
 }
 
-func newLive(t *testing.T, content string) (*router.Live, *cache.Store) {
+// newTestServer returns a server for the config in content, not listening.
+func newTestServer(t *testing.T, content string) *server {
 	cfg, err := config.Parse([]byte(content))
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := cache.NewStore(cfg.CacheLimits())
-	snap, err := router.Build(cfg, store)
+	s, err := newServer(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return router.NewLive(snap), store
+	return s
 }
 
-func body(t *testing.T, live *router.Live) string {
-	h, err := live.Handler("public")
+// body returns what s's listener "public" answers to GET http://api.local/.
+func body(t *testing.T, s *server) string {
+	h, err := s.live.handler("public")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,21 +54,21 @@ func body(t *testing.T, live *router.Live) string {
 }
 
 func TestReloadAppliesNewConfig(t *testing.T) {
-	live, store := newLive(t, configFor(backend(t, "old")))
-	if err := reload([]byte(configFor(backend(t, "new"))), store, live); err != nil {
+	s := newTestServer(t, configFor(backend(t, "old")))
+	if err := s.reload([]byte(configFor(backend(t, "new")))); err != nil {
 		t.Fatal(err)
 	}
-	if got := body(t, live); got != "new" {
+	if got := body(t, s); got != "new" {
 		t.Errorf("body = %q, want the new upstream", got)
 	}
 }
 
 func TestReloadKeepsOldConfigOnError(t *testing.T) {
-	live, store := newLive(t, configFor(backend(t, "old")))
-	if err := reload([]byte(`{"listeners": [`), store, live); err == nil {
+	s := newTestServer(t, configFor(backend(t, "old")))
+	if err := s.reload([]byte(`{"listeners": [`)); err == nil {
 		t.Fatal("broken config was accepted")
 	}
-	if got := body(t, live); got != "old" {
+	if got := body(t, s); got != "old" {
 		t.Errorf("body = %q, want the old upstream still serving", got)
 	}
 }
@@ -100,7 +99,7 @@ func TestShutdownFinishesInFlightRequest(t *testing.T) {
 	}()
 	<-started
 	done := make(chan error, 1)
-	go func() { done <- shutdown([]*http.Server{srv}, 5*time.Second) }()
+	go func() { done <- (&server{servers: []*http.Server{srv}}).shutdown(5 * time.Second) }()
 	for { // release the handler only once shutdown has stopped accepting connections
 		c, err := net.Dial("tcp", ln.Addr().String())
 		if err != nil {
@@ -147,7 +146,7 @@ func TestShutdownDestroysPluginFactories(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, path) }()
+	go func() { done <- Run(ctx, path) }()
 	for deadline := time.Now().Add(5 * time.Second); p.created.Load() == 0; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the plugin was never created")
@@ -161,5 +160,62 @@ func TestShutdownDestroysPluginFactories(t *testing.T) {
 	}
 	if got := p.destroyed.Load(); got != 1 {
 		t.Errorf("destroyed %d factories at shutdown, want 1", got)
+	}
+}
+
+func TestFailedListenerStopsEverythingStarted(t *testing.T) {
+	p := &lifetime{}
+	name := fmt.Sprintf("lifetime-%d", plugins.Add(1))
+	hook.Register(name, p)
+	first := freeAddr(t)
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := `{"listeners": [
+	   {"name": "first", "address": "` + first + `", "hooks": [{"name": "` + name + `"}],
+	    "hosts": [{"name": "api", "domains": ["api.local"], "routes": [{"prefix": "/", "upstream": "up"}]}]},
+	   {"name": "second", "address": "` + taken.Addr().String() + `",
+	    "hosts": [{"name": "api", "domains": ["api.local"], "routes": [{"prefix": "/", "upstream": "up"}]}]}],
+	 "upstreams": [{"name": "up", "endpoints": ["` + backend(t, "a") + `"]}]}`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Run(context.Background(), path); err == nil {
+		t.Fatal("Run started although the second listener's address is taken")
+	}
+	if ln, err := net.Listen("tcp", first); err != nil {
+		t.Errorf("the first listener still holds %s: %v", first, err)
+	} else {
+		ln.Close()
+	}
+	if got := p.destroyed.Load(); got != 1 {
+		t.Errorf("destroyed %d factories, want 1", got)
+	}
+}
+
+func TestRunReportsAnUnusableConfig(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	missingCert := `{"listeners": [{"name": "public", "address": "127.0.0.1:0", "tls": [{"cert_file": "missing.crt", "key_file": "missing.key"}],
+	  "hosts": [{"name": "api", "domains": ["api.local"], "routes": [{"prefix": "/", "upstream": "up"}]}]}],
+	 "upstreams": [{"name": "up", "endpoints": ["http://127.0.0.1:1"]}]}`
+	for name, path := range map[string]string{
+		"no file":      filepath.Join(dir, "absent.json"),
+		"invalid":      write("invalid.json", `{"listeners": []}`),
+		"missing cert": write("cert.json", missingCert),
+	} {
+		if err := Run(context.Background(), path); err == nil {
+			t.Errorf("%s: Run started; want an error", name)
+		}
 	}
 }

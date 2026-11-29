@@ -27,7 +27,7 @@ func validConfig() *config.Config {
 		Upstreams: []config.Upstream{
 			{Name: "api", Endpoints: []string{"http://127.0.0.1:9001"},
 				Cache: &config.UpstreamCache{Enabled: true, PrivateHeaders: []string{"X-Api-Key"}}},
-			{Name: "api-v1", Policy: "failover", Endpoints: []string{
+			{Name: "api-v1", LBPolicy: "failover", Endpoints: []string{
 				"http://127.0.0.1:9002",
 				"https://backup.example.com/base?k=v",
 			}},
@@ -76,27 +76,39 @@ func TestValidateErrors(t *testing.T) {
 			second.Name = "other"
 			c.Listeners = append(c.Listeners, second)
 		}, `listener "other": address ":8443" already used by listener "public"`},
+		{"same address spelled differently", func(c *config.Config) {
+			second := *listener(c)
+			second.Name, second.Address = "other", "0.0.0.0:8443"
+			c.Listeners = append(c.Listeners, second)
+		}, `listener "other": address "0.0.0.0:8443" already used by listener "public"`},
 		{"cert without key", func(c *config.Config) { listener(c).TLS[0].KeyFile = "" }, `listener "public": tls 0: cert_file and key_file are required`},
-		{"bump with tls", func(c *config.Config) { listener(c).Bump = &config.Bump{CADir: "ca"} }, `listener "public": bump and tls are exclusive`},
+		{"bump with tls", func(c *config.Config) { listener(c).Bump = &config.Bump{CADir: "ca"} }, `listener "public": bump and tls are mutually exclusive`},
 		{"bump without ca_dir", func(c *config.Config) { listener(c).TLS, listener(c).Bump = nil, &config.Bump{} }, `listener "public": bump: ca_dir is required`},
 		{"no hosts", func(c *config.Config) { listener(c).Hosts = nil }, `listener "public": no hosts`},
 		{"connect on a public address", func(c *config.Config) {
 			listener(c).TLS, listener(c).Connect, listener(c).Address = nil, true, "0.0.0.0:8080"
 		}, `listener "public": connect: address must be loopback`},
 		{"connect with tls", func(c *config.Config) { listener(c).Connect, listener(c).Address = true, "127.0.0.1:8080" },
-			`listener "public": connect and tls are exclusive`},
+			`listener "public": connect and tls are mutually exclusive`},
 		{"proxy_protocol on a public address", func(c *config.Config) {
 			listener(c).ProxyProtocol, listener(c).Address = true, "0.0.0.0:8080"
 		}, `listener "public": proxy_protocol: address must be loopback`},
 		{"proxy_protocol with connect", func(c *config.Config) {
 			listener(c).TLS, listener(c).Connect, listener(c).ProxyProtocol, listener(c).Address = nil, true, true, "127.0.0.1:8080"
-		}, `listener "public": connect and proxy_protocol are exclusive`},
+		}, `listener "public": connect and proxy_protocol are mutually exclusive`},
 		{"dns refresh too often", func(c *config.Config) { upstream(c).DNSRefresh = config.Duration(100 * time.Millisecond) },
 			`upstream "api": dns_refresh must be at least 1s`},
 		{"h2c with an https endpoint", func(c *config.Config) { c.Upstreams[1].H2C = true },
-			`upstream "api-v1": h2c: endpoint 1 is https; h2c is for http:// endpoints`},
+			`upstream "api-v1": endpoint 1: h2c: must be http://`},
+		{"admin address without port", func(c *config.Config) { c.Admin = &config.Admin{Address: "9901"} }, `admin: address "9901"`},
+		{"admin on a public address", func(c *config.Config) { c.Admin = &config.Admin{Address: "0.0.0.0:9901"} },
+			`admin: address must be loopback`},
+		{"admin on a listener's address", func(c *config.Config) {
+			listener(c).Address = "127.0.0.1:9901"
+			c.Admin = &config.Admin{Address: "127.0.0.1:9901"}
+		}, `admin: address "127.0.0.1:9901" already used by listener "public"`},
 		{"hook without name", func(c *config.Config) { listener(c).Hooks = []config.Hook{{}} }, `listener "public": hook 0: empty name`},
-		{"hook listed twice", func(c *config.Config) { listener(c).Hooks = []config.Hook{{Name: "x"}, {Name: "x"}} }, `listener "public": hook 1: "x" listed twice`},
+		{"hook listed twice", func(c *config.Config) { listener(c).Hooks = []config.Hook{{Name: "x"}, {Name: "x"}} }, `listener "public": hook 1: duplicate name "x"`},
 
 		{"host without name", func(c *config.Config) { host(c).Name = "" }, `listener "public": host 0: empty name`},
 		{"duplicate host name", func(c *config.Config) {
@@ -129,6 +141,8 @@ func TestValidateErrors(t *testing.T) {
 		{"unknown upstream", func(c *config.Config) { host(c).Routes[0].Upstream = "nope" }, `route "/v1": unknown upstream "nope"`},
 		{"lowercase method", func(c *config.Config) { host(c).Routes[0].Methods = []string{"post"} },
 			`route "/v1": method "post" must be uppercase`},
+		{"empty method", func(c *config.Config) { host(c).Routes[0].Methods = []string{""} },
+			`route "/v1": empty method`},
 		{"header match without name", func(c *config.Config) { host(c).Routes[0].Headers = []config.HeaderMatch{{}} },
 			`route "/v1": header 0: empty name`},
 		{"broader methods hide a route", func(c *config.Config) {
@@ -146,7 +160,7 @@ func TestValidateErrors(t *testing.T) {
 
 		{"upstream without name", func(c *config.Config) { upstream(c).Name = "" }, "upstream 0: empty name"},
 		{"duplicate upstream name", func(c *config.Config) { c.Upstreams[1].Name = "api" }, `upstream "api": duplicate name`},
-		{"unknown policy", func(c *config.Config) { upstream(c).Policy = "random" }, `upstream "api": unknown policy "random"`},
+		{"unknown lb_policy", func(c *config.Config) { upstream(c).LBPolicy = "random" }, `upstream "api": unknown lb_policy "random"`},
 		{"no endpoints", func(c *config.Config) { upstream(c).Endpoints = nil }, `upstream "api": no endpoints`},
 		{"upstream tls without ca_file", func(c *config.Config) { upstream(c).TLS = &config.UpstreamTLS{} }, `upstream "api": tls: ca_file is required`},
 		{"endpoint not a URL", func(c *config.Config) { upstream(c).Endpoints = []string{"http://[::1"} }, `upstream "api": endpoint 0: invalid URL`},
@@ -157,12 +171,12 @@ func TestValidateErrors(t *testing.T) {
 		{"negative cache size", func(c *config.Config) { c.Cache.MaxSize = -1 }, "cache: max_size must not be negative"},
 		{"negative response size", func(c *config.Config) { c.Cache.MaxResponseSize = -1 }, "cache: max_response_size must not be negative"},
 		{"empty private header", func(c *config.Config) { upstream(c).Cache.PrivateHeaders = []string{""} },
-			`upstream "api": cache: private header 0: empty`},
+			`upstream "api": cache: private header 0: empty name`},
 		{"private header with space", func(c *config.Config) { upstream(c).Cache.PrivateHeaders = []string{"X Api"} },
 			`private header 0: invalid name "X Api"`},
 		{"private header with colon", func(c *config.Config) { upstream(c).Cache.PrivateHeaders = []string{"X-Api-Key:"} },
 			`private header 0: invalid name "X-Api-Key:"`},
-		{"negative max failures", func(c *config.Config) { upstream(c).Health.MaxFailures = -1 },
+		{"negative limit failures", func(c *config.Config) { upstream(c).Health.MaxFailures = -1 },
 			`upstream "api": health: max_failures must not be negative`},
 		{"negative eject duration", func(c *config.Config) { upstream(c).Health.EjectDuration = config.Duration(-time.Second) },
 			"health: eject_duration must not be negative"},
@@ -201,9 +215,9 @@ func TestCacheLimits(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			max, response := (&config.Config{Cache: tt.cache}).CacheLimits()
-			if max != tt.wantMax || response != tt.wantResponse {
-				t.Errorf("CacheLimits() = %d, %d; want %d, %d", max, response, tt.wantMax, tt.wantResponse)
+			limit, response := (&config.Config{Cache: tt.cache}).CacheLimits()
+			if limit != tt.wantMax || response != tt.wantResponse {
+				t.Errorf("CacheLimits() = %d, %d; want %d, %d", limit, response, tt.wantMax, tt.wantResponse)
 			}
 		})
 	}

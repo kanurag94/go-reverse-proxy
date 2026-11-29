@@ -123,7 +123,7 @@ func TestShutdownClosesTheListener(t *testing.T) {
 	}
 	if c, err := net.Dial("tcp", f.addr); err == nil {
 		c.Close()
-		t.Error("the real listener still accepts after Shutdown")
+		t.Error("the origin listener still accepts after Shutdown")
 	}
 }
 
@@ -152,7 +152,7 @@ func handle(t *testing.T, il *Listener, dst string) net.Conn {
 	return c
 }
 
-// realServer stands for the real destination: a TLS server whose certificate is for example.com.
+// realServer stands for the origin destination: a TLS server whose certificate is for example.com.
 func realServer(t *testing.T) (*httptest.Server, *x509.CertPool) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "real") }))
 	t.Cleanup(srv.Close)
@@ -179,17 +179,17 @@ func over(t *testing.T, conn net.Conn, roots *x509.CertPool, sni string) string 
 
 func TestPassesThroughOtherNames(t *testing.T) {
 	f := serve(t)
-	real, realRoots := realServer(t)
-	// trusting only the real server's certificate proves the TLS was not touched
-	if got := over(t, handle(t, f.il, real.Listener.Addr().String()), realRoots, "example.com"); got != "real" {
-		t.Errorf("got %q, want the real server's answer", got)
+	origin, realRoots := realServer(t)
+	// trusting only the origin server's certificate proves the TLS was not touched
+	if got := over(t, handle(t, f.il, origin.Listener.Addr().String()), realRoots, "example.com"); got != "real" {
+		t.Errorf("got %q, want the origin server's answer", got)
 	}
 }
 
 func TestPassesThroughNonHTTPALPN(t *testing.T) {
 	f := serve(t)
-	real, _ := realServer(t)
-	acme, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: real.TLS.Certificates, NextProtos: []string{"acme-tls/1"}})
+	origin, _ := realServer(t)
+	acme, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: origin.TLS.Certificates, NextProtos: []string{"acme-tls/1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,8 +204,8 @@ func TestPassesThroughNonHTTPALPN(t *testing.T) {
 	if err := c.Handshake(); err != nil {
 		t.Fatal(err)
 	}
-	if st := c.ConnectionState(); st.NegotiatedProtocol != "acme-tls/1" || !st.PeerCertificates[0].Equal(real.Certificate()) {
-		t.Errorf("reached %q, %s; want the real server even for a bumped name", st.NegotiatedProtocol, st.PeerCertificates[0].Subject)
+	if st := c.ConnectionState(); st.NegotiatedProtocol != "acme-tls/1" || !st.PeerCertificates[0].Equal(origin.Certificate()) {
+		t.Errorf("reached %q, %s; want the origin server even for a bumped name", st.NegotiatedProtocol, st.PeerCertificates[0].Subject)
 	}
 }
 
@@ -226,6 +226,27 @@ func TestPassesThroughNonTLS(t *testing.T) {
 	io.WriteString(c, "GET / HTTP/1.0\r\n\r\n")
 	if got := readN(t, c, 18); got != "GET / HTTP/1.0\r\n\r\n" {
 		t.Errorf("echoed %q, want the first bytes intact", got)
+	}
+}
+
+func TestServerSpeaksFirstIsPassedThrough(t *testing.T) {
+	f := serve(t)
+	smtp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer smtp.Close()
+	go func() {
+		if c, err := smtp.Accept(); err == nil {
+			io.WriteString(c, "220 ready\r\n") // the server greets first; the client waits for it
+			c.Close()
+		}
+	}()
+	f.il.timeout = 100 * time.Millisecond
+	c := handle(t, f.il, smtp.Addr().String())
+	c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if got := readN(t, c, 11); got != "220 ready\r\n" {
+		t.Errorf("read %q, want the server's greeting passed through", got)
 	}
 }
 
@@ -295,15 +316,15 @@ func eventually(t *testing.T, ok func() bool, want string, log *syncBuffer) {
 func TestLogsEachConnection(t *testing.T) {
 	log := captureLog(t)
 	f := serve(t)
-	real, realRoots := realServer(t)
-	c := handle(t, f.il, real.Listener.Addr().String())
+	origin, realRoots := realServer(t)
+	c := handle(t, f.il, origin.Listener.Addr().String())
 	over(t, c, realRoots, "example.com")
 	c.Close()
 	get(f.addr, f.roots, bumped, true)
-	counts := regexp.MustCompile(`sent=[1-9].* received=[1-9]`)
+	counts := regexp.MustCompile(`bytes_to_upstream=[1-9].* bytes_to_client=[1-9]`)
 	eventually(t, func() bool {
 		s := log.String()
-		return strings.Contains(s, "mode=passthrough") && strings.Contains(s, "destination="+real.Listener.Addr().String()) &&
+		return strings.Contains(s, "mode=passthrough") && strings.Contains(s, "destination="+origin.Listener.Addr().String()) &&
 			counts.MatchString(s) && strings.Contains(s, "mode=bump") && strings.Contains(s, "sni="+bumped)
 	}, "a passthrough line with destination and byte counts, and a bump line with the sni", log)
 }
@@ -358,14 +379,33 @@ func TestHandleReturnsWhenBumpedConnectionCloses(t *testing.T) {
 	}
 }
 
+// A client that hangs up before its first byte is closed, not passed through.
+func TestHandleClosesClientGoneBeforeHello(t *testing.T) {
+	il := New(nil, func(string) bool { return true })
+	dialed := false
+	il.dial = func(context.Context, string, string) (net.Conn, error) {
+		dialed = true
+		return nil, errors.New("unused")
+	}
+	server, client := net.Pipe()
+	client.Close()
+	il.Handle(server, "example.test:443")
+	if dialed {
+		t.Error("a connection with no bytes at all was passed through")
+	}
+	if _, err := server.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("write after Handle: %v; want the connection closed", err)
+	}
+}
+
 func TestWithoutCANothingIsBumped(t *testing.T) {
 	il := New(nil, func(string) bool { return true })
-	real, _ := realServer(t)
-	c := tls.Client(handle(t, il, real.Listener.Addr().String()), &tls.Config{ServerName: bumped, InsecureSkipVerify: true})
+	origin, _ := realServer(t)
+	c := tls.Client(handle(t, il, origin.Listener.Addr().String()), &tls.Config{ServerName: bumped, InsecureSkipVerify: true})
 	if err := c.Handshake(); err != nil {
 		t.Fatal(err)
 	}
-	if !c.ConnectionState().PeerCertificates[0].Equal(real.Certificate()) {
+	if !c.ConnectionState().PeerCertificates[0].Equal(origin.Certificate()) {
 		t.Error("a configured name was bumped without a CA")
 	}
 }

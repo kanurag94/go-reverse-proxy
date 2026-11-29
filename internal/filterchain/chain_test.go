@@ -35,7 +35,7 @@ func (l *callLog) all() []string {
 
 // recorder logs every callback it receives.
 type recorder struct {
-	hook.EmptyFilter
+	hook.PassThroughFilter
 	tag string
 	log *callLog
 }
@@ -78,7 +78,7 @@ func recording(tag string, log *callLog) *factory {
 	return &factory{make: func(hook.Handle) hook.Filter { return &recorder{tag: tag, log: log} }}
 }
 
-type headerEditor struct{ hook.EmptyFilter }
+type headerEditor struct{ hook.PassThroughFilter }
 
 func (headerEditor) OnRequestHeaders(h http.Header, eos bool) hook.Status {
 	h.Set("X-Req", "added")
@@ -91,7 +91,7 @@ func (headerEditor) OnResponseHeaders(status int, h http.Header, eos bool) hook.
 }
 
 type denier struct {
-	hook.EmptyFilter
+	hook.PassThroughFilter
 	h   hook.Handle
 	log *callLog
 }
@@ -242,7 +242,7 @@ func TestNilFilterSkipsTheRequest(t *testing.T) {
 
 // prefixer prepends its tag to request and response bodies.
 type prefixer struct {
-	hook.EmptyFilter
+	hook.PassThroughFilter
 	tag        string
 	dropLength bool
 	started    [2]bool
@@ -301,7 +301,7 @@ func TestStaleContentLengthAbortsTheResponse(t *testing.T) {
 }
 
 type holder struct {
-	hook.EmptyFilter
+	hook.PassThroughFilter
 	held []byte
 }
 
@@ -333,7 +333,7 @@ func TestDroppedRequestLengthIsSentChunked(t *testing.T) {
 }
 
 type buffering struct {
-	hook.EmptyFilter
+	hook.PassThroughFilter
 	h       hook.Handle
 	request bool
 	inspect func(h hook.Handle, body []byte) []byte
@@ -423,7 +423,7 @@ func TestBufferedRequestRewriteSetsLength(t *testing.T) {
 }
 
 func TestBufferedRequestTooLarge(t *testing.T) {
-	big := strings.Repeat("x", filterchain.MaxBufferedBody+1)
+	big := strings.Repeat("x", hook.MaxBufferedBody+1)
 	res, _ := post(t, serve(t, ok, bufferingOn(true, &callLog{}, keep)), big)
 	if res.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Errorf("status %d, want 413", res.StatusCode)
@@ -463,7 +463,7 @@ func TestBufferedResponseArrivesWholeWithItsLength(t *testing.T) {
 
 func TestBufferedResponseTooLarge(t *testing.T) {
 	huge := func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, strings.Repeat("x", filterchain.MaxBufferedBody+1))
+		io.WriteString(w, strings.Repeat("x", hook.MaxBufferedBody+1))
 	}
 	res, _ := get(t, serve(t, huge, bufferingOn(false, &callLog{}, keep))+"/")
 	if res.StatusCode != http.StatusBadGateway {
@@ -480,5 +480,83 @@ func TestBufferedResponseReplacesUpstreamLength(t *testing.T) {
 	res, body := get(t, serve(t, sized, bufferingOn(false, &callLog{}, double))+"/")
 	if body != "abab" || res.ContentLength != 4 {
 		t.Errorf("got %q with length %d, want abab with length 4", body, res.ContentLength)
+	}
+}
+
+// bodyReplier tries to answer the request from its streaming body callback.
+type bodyReplier struct {
+	hook.PassThroughFilter
+	h hook.Handle
+}
+
+func (b bodyReplier) OnRequestBody(chunk []byte, endOfStream bool) []byte {
+	b.h.SendLocalReply(http.StatusForbidden, nil, []byte("denied"))
+	return chunk
+}
+
+func TestLocalReplyWhileStreamingTheRequestIsIgnored(t *testing.T) {
+	replier := &factory{make: func(h hook.Handle) hook.Filter { return bodyReplier{h: h} }}
+	echo := func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		io.WriteString(w, "ok")
+	}
+	res, body := post(t, serve(t, echo, replier), "streamed")
+	if res.StatusCode != http.StatusOK || body != "ok" {
+		t.Errorf("got %d %q; want the upstream's answer: a streaming body callback cannot reply", res.StatusCode, body)
+	}
+}
+
+// bufferingResponses buffers every response body.
+type bufferingResponses struct{ hook.PassThroughFilter }
+
+func (bufferingResponses) OnResponseHeaders(status int, h http.Header, endOfStream bool) hook.Status {
+	return hook.StopAndBuffer
+}
+
+func TestBufferedResponseWithoutBodyKeepsItsLength(t *testing.T) {
+	buffering := &factory{make: func(hook.Handle) hook.Filter { return bufferingResponses{} }}
+	url := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/no-content" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Length", "5") // a HEAD answer: the length of the body a GET would get
+	}, buffering)
+
+	head, err := client.Head(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head.Body.Close()
+	noContent, _ := get(t, url+"/no-content")
+	if head.ContentLength != 5 || noContent.Header.Get("Content-Length") != "" {
+		t.Errorf("HEAD Content-Length %d, 204 Content-Length %q; want 5 and none",
+			head.ContentLength, noContent.Header.Get("Content-Length"))
+	}
+}
+
+func TestFlushBeforeHeadersRunsResponseFilters(t *testing.T) {
+	editing := &factory{make: func(hook.Handle) hook.Filter { return headerEditor{} }}
+	res, body := get(t, serve(t, func(w http.ResponseWriter, r *http.Request) {
+		http.NewResponseController(w).Flush()
+		io.WriteString(w, "ok")
+	}, editing))
+	if res.Header.Get("X-Resp") != "added" || body != "ok" {
+		t.Errorf("X-Resp %q, body %q; want the filters' headers on a response flushed before it wrote any", res.Header.Get("X-Resp"), body)
+	}
+}
+
+func TestLocalReplyWhileStreamingDoesNotRaceTheResponse(t *testing.T) {
+	replier := &factory{make: func(h hook.Handle) hook.Filter { return bodyReplier{h: h} }}
+	writesWhileReading := func(w http.ResponseWriter, r *http.Request) {
+		done := make(chan struct{})
+		go func() { io.Copy(io.Discard, r.Body); close(done) }() // the body callbacks run here, as a transport would run them
+		w.WriteHeader(http.StatusOK)
+		<-done
+		io.WriteString(w, "ok")
+	}
+	res, body := post(t, serve(t, writesWhileReading, replier), strings.Repeat("x", 64<<10))
+	if res.StatusCode != http.StatusOK || body != "ok" {
+		t.Errorf("got %d %q; want the handler's answer", res.StatusCode, body)
 	}
 }

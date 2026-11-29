@@ -35,7 +35,7 @@ func TestStreamsBeforeUpstreamFinishes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.contentType+" "+tt.length, func(t *testing.T) {
 			release := make(chan struct{})
-			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", tt.contentType)
 				if tt.length != "" {
 					w.Header().Set("Content-Length", tt.length)
@@ -45,8 +45,8 @@ func TestStreamsBeforeUpstreamFinishes(t *testing.T) {
 				<-release
 				io.WriteString(w, "data: 2\n\n")
 			}))
-			defer backend.Close()
-			front := httptest.NewServer(proxyTo(t, backend.URL))
+			defer upstreamServer.Close()
+			front := httptest.NewServer(proxyTo(t, upstreamServer.URL))
 			defer front.Close()
 			defer close(release)
 
@@ -60,14 +60,14 @@ func TestStreamsBeforeUpstreamFinishes(t *testing.T) {
 
 func TestFlushesStreamHeadersImmediately(t *testing.T) {
 	release := make(chan struct{})
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
 		<-release
 	}))
-	defer backend.Close()
-	front := httptest.NewServer(proxyTo(t, backend.URL))
+	defer upstreamServer.Close()
+	front := httptest.NewServer(proxyTo(t, upstreamServer.URL))
 	defer front.Close()
 	defer close(release)
 
@@ -77,14 +77,14 @@ func TestFlushesStreamHeadersImmediately(t *testing.T) {
 }
 
 func TestForwardsResponseTrailers(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Trailer", "X-Checksum")
 		io.WriteString(w, "body")
 		w.Header().Set("X-Checksum", "abc")
 		w.Header().Set(http.TrailerPrefix+"X-Late", "xyz")
 	}))
-	defer backend.Close()
-	front := httptest.NewServer(proxyTo(t, backend.URL))
+	defer upstreamServer.Close()
+	front := httptest.NewServer(proxyTo(t, upstreamServer.URL))
 	defer front.Close()
 
 	res := get(t, front.URL)
@@ -103,13 +103,13 @@ func TestForwardsResponseTrailers(t *testing.T) {
 }
 
 func TestUpstreamFailureMidBodyIsNotACleanEnd(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "partial")
 		w.(http.Flusher).Flush()
 		panic(http.ErrAbortHandler)
 	}))
-	defer backend.Close()
-	front := httptest.NewServer(proxyTo(t, backend.URL))
+	defer upstreamServer.Close()
+	front := httptest.NewServer(proxyTo(t, upstreamServer.URL))
 	defer front.Close()
 
 	body, err := io.ReadAll(get(t, front.URL).Body)

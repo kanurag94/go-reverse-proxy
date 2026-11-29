@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"bytes"
@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/kanurag94/go-reverse-proxy/internal/router"
 	"github.com/kanurag94/go-reverse-proxy/pkg/config"
 )
 
@@ -36,12 +35,12 @@ func TestProxyProtocolBumpSeesTheClient(t *testing.T) {
 	l := config.Listener{Name: "redirected", Address: "127.0.0.1:0", ProxyProtocol: true, Bump: &config.Bump{CADir: caDir},
 		Hosts: []config.Host{{Name: "api", Domains: []string{name}, Routes: []config.Route{{Prefix: "/", Upstream: "api"}}}}}
 	u := config.Upstream{Name: "api", Endpoints: []string{"http://127.0.0.1:1"}}
-	snap, err := router.Build(&config.Config{Listeners: []config.Listener{l}, Upstreams: []config.Upstream{u}}, nil)
+	snap, err := buildSnapshot(&config.Config{Listeners: []config.Listener{l}, Upstreams: []config.Upstream{u}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clients := make(chan string, 1)
-	addr := serveListener(t, l, router.NewLive(snap), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	addr := serveListener(t, l, newLive(snap), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clients <- r.RemoteAddr
 		io.WriteString(w, "ok")
 	}))

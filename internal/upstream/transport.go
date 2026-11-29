@@ -17,15 +17,17 @@ type Timeouts struct {
 	ResponseHeader time.Duration
 }
 
+// Defaults for zero Timeouts fields.
 const (
 	defaultConnectTimeout        = 5 * time.Second
 	defaultResponseHeaderTimeout = 30 * time.Second
 )
 
-// NewTransport returns the HTTP client for one upstream: Go's default Transport
-// with the settings a proxy needs. It verifies endpoints against the roots in
-// caFile, or the system's when caFile is "". With h2c it speaks HTTP/2 without
-// TLS to http:// endpoints.
+// NewTransport returns the transport for one upstream, which is Go's default
+// Transport with the settings a proxy needs. It verifies endpoints against the
+// roots in caFile, or the system's when caFile is "". With h2c it speaks HTTP/2
+// without TLS to http:// endpoints. It returns an error if caFile cannot be read
+// or holds no certificates.
 func NewTransport(t Timeouts, caFile string, h2c bool) (*http.Transport, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil               // never send upstream traffic through $HTTP_PROXY
@@ -41,16 +43,19 @@ func NewTransport(t Timeouts, caFile string, h2c bool) (*http.Transport, error) 
 		if err != nil {
 			return nil, err
 		}
-		tr.TLSClientConfig = &tls.Config{RootCAs: roots} // still verified; HTTP/2 stays on
+		// Only the roots change. Certificates are still verified, and
+		// ForceAttemptHTTP2 keeps HTTP/2 on despite the custom TLS config.
+		tr.TLSClientConfig = &tls.Config{RootCAs: roots}
 	}
 	if h2c {
 		tr.Protocols = new(http.Protocols)
-		tr.Protocols.SetUnencryptedHTTP2(true) // without HTTP1, http:// requests use HTTP/2 with prior knowledge
+		tr.Protocols.SetUnencryptedHTTP2(true) // HTTP1 stays unset, so http:// requests use HTTP/2 with prior knowledge (RFC 9113 §3.3)
 	}
 	return tr, nil
 }
 
-// loadRoots reads a PEM file of certificates to trust.
+// loadRoots returns a pool of the certificates in the PEM file at path. It
+// returns an error if the file cannot be read or holds no certificates.
 func loadRoots(path string) (*x509.CertPool, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {

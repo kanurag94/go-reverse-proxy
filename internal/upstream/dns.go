@@ -15,11 +15,15 @@ type Resolver interface {
 	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
+// lookupTimeout bounds one refresh, covering the lookups of all hostnames together.
 const lookupTimeout = 2 * time.Second
 
 // FollowDNS gives every address the endpoints' hostnames resolve to a member of
-// its own, and looks again every interval until ctx is done. When a lookup fails
-// the pool keeps its members: before the first success, the endpoints as configured.
+// its own, like an Envoy STRICT_DNS cluster. The first lookup runs before FollowDNS
+// returns; after that it looks again every interval until ctx is done. Each
+// refresh has lookupTimeout for all hostnames together. If any hostname fails to
+// resolve, the refresh is skipped and the pool keeps its current members, which
+// before the first success are the endpoints as configured.
 func (p *Pool) FollowDNS(ctx context.Context, r Resolver, interval time.Duration) {
 	refresh := func() {
 		endpoints, err := resolve(ctx, r, p.configured)
@@ -44,8 +48,9 @@ func (p *Pool) FollowDNS(ctx context.Context, r Resolver, interval time.Duration
 	}()
 }
 
-// resolve returns one endpoint per address of each endpoint's hostname, in a
-// stable order; endpoints given by IP address are kept as they are.
+// resolve returns one endpoint per address of each endpoint's hostname, sorted by
+// address so the order is stable. Endpoints given by IP address are kept as they
+// are. It returns an error if any hostname fails to resolve or has no addresses.
 func resolve(ctx context.Context, r Resolver, endpoints []*Endpoint) ([]*Endpoint, error) {
 	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
@@ -65,7 +70,7 @@ func resolve(ctx context.Context, r Resolver, endpoints []*Endpoint) ([]*Endpoin
 		}
 		slices.SortFunc(addrs, func(a, b net.IPAddr) int { return bytes.Compare(a.IP.To16(), b.IP.To16()) })
 		for _, a := range addrs {
-			out = append(out, e.At(a.IP.String()))
+			out = append(out, e.withAddress(a.IP.String()))
 		}
 	}
 	return out, nil

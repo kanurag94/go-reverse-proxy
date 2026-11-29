@@ -18,7 +18,7 @@ func named(name string) http.Handler {
 }
 
 func testMux() *router.Mux {
-	return router.NewMux([]router.Host{
+	return router.NewMux([]router.VirtualHost{
 		{
 			Domains: []string{"api.example.com", "api.internal"},
 			Routes: []router.Route{
@@ -92,7 +92,7 @@ func TestMuxRouting(t *testing.T) {
 }
 
 func TestMuxMatchesMethodsAndHeaders(t *testing.T) {
-	m := router.NewMux([]router.Host{{
+	m := router.NewMux([]router.VirtualHost{{
 		Domains: []string{"api.example.com"},
 		Routes: []router.Route{
 			{Prefix: "/v1", Methods: []string{"POST"}, Handler: named("writes")},
@@ -123,5 +123,14 @@ func TestMuxMatchesMethodsAndHeaders(t *testing.T) {
 				t.Errorf("routed to %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestMuxHasDomain(t *testing.T) {
+	m := router.NewMux([]router.VirtualHost{{Domains: []string{"api.example.com"}}})
+	for host, want := range map[string]bool{"api.example.com": true, "API.example.com.:443": true, "other.example.com": false} {
+		if got := m.HasDomain(host); got != want {
+			t.Errorf("HasDomain(%q) = %v, want %v", host, got, want)
+		}
 	}
 }

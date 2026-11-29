@@ -17,18 +17,20 @@ import (
 
 const headerTimeout = 10 * time.Second // how long a connection may take to send its header
 
+// signature opens every PROXY protocol v2 header.
 var signature = []byte("\r\n\r\n\x00\r\nQUIT\n")
 
+// The commands of a v2 header, and the address families this package reads.
 const (
 	cmdLocal = 0x0 // the sender's own connection, such as a health check
-	cmdProxy = 0x1
+	cmdProxy = 0x1 // a connection relayed for a client, whose addresses follow
 	tcp4     = 0x11
 	tcp6     = 0x21
 )
 
 // Listener reads the header of each connection it accepts. It reads them in the
-// background, so a client slow to send one holds up no other, and Accept
-// returns the connections whose header is valid; the rest are closed.
+// background, so a client slow to send one holds up no other. Accept returns
+// the connections whose header is valid, and the rest are closed.
 type Listener struct {
 	ln    net.Listener
 	ready chan net.Conn
@@ -36,12 +38,16 @@ type Listener struct {
 	once  sync.Once
 }
 
+// NewListener returns a Listener that accepts ln's connections and reads their
+// headers.
 func NewListener(ln net.Listener) *Listener {
 	l := &Listener{ln: ln, ready: make(chan net.Conn), done: make(chan struct{})}
 	go l.acceptLoop()
 	return l
 }
 
+// acceptLoop queues each connection ln accepts until ln fails or is closed,
+// then stops Accept.
 func (l *Listener) acceptLoop() {
 	for {
 		c, err := l.ln.Accept()
@@ -49,11 +55,13 @@ func (l *Listener) acceptLoop() {
 			l.stop()
 			return
 		}
-		go l.read(c)
+		go l.queue(c)
 	}
 }
 
-func (l *Listener) read(c net.Conn) {
+// queue reads c's header and hands the result to Accept. It closes c when the
+// header is invalid or the Listener stops first.
+func (l *Listener) queue(c net.Conn) {
 	pc, err := readHeader(c)
 	if err != nil {
 		slog.Warn("PROXY protocol header", "from", c.RemoteAddr().String(), "err", err)
@@ -67,6 +75,8 @@ func (l *Listener) read(c net.Conn) {
 	}
 }
 
+// Accept returns the next connection whose header is valid, or net.ErrClosed
+// once the Listener has stopped.
 func (l *Listener) Accept() (net.Conn, error) {
 	select {
 	case c := <-l.ready:
@@ -79,22 +89,31 @@ func (l *Listener) Accept() (net.Conn, error) {
 // Close closes the socket, which ends the accept loop and with it Accept.
 func (l *Listener) Close() error { return l.ln.Close() }
 
+// Addr returns the socket's address.
 func (l *Listener) Addr() net.Addr { return l.ln.Addr() }
 
+// stop makes Accept return net.ErrClosed. It is safe to call more than once.
 func (l *Listener) stop() { l.once.Do(func() { close(l.done) }) }
 
-// Conn is a connection after its header. RemoteAddr is the client the header
-// names; Destination is where that client was going, "" for a LOCAL header.
+// Conn is a connection whose header has been read. Its RemoteAddr is the client
+// the header names, and its Destination is where that client was going.
 type Conn struct {
 	net.Conn
 	client net.Addr
 	dst    string
 }
 
+// RemoteAddr returns the client address the header names, or the connection's
+// own remote address for a LOCAL header.
 func (c *Conn) RemoteAddr() net.Addr { return c.client }
-func (c *Conn) Destination() string  { return c.dst }
 
-// readHeader reads exactly c's header, leaving what follows it unread.
+// Destination returns the address the client was going to, or "" for a LOCAL
+// header.
+func (c *Conn) Destination() string { return c.dst }
+
+// readHeader reads exactly c's header, leaving what follows it unread. It
+// returns an error if the header does not arrive within headerTimeout, is
+// malformed, or uses a version, command or address family it does not support.
 func readHeader(c net.Conn) (*Conn, error) {
 	c.SetReadDeadline(time.Now().Add(headerTimeout))
 	defer c.SetReadDeadline(time.Time{})
@@ -109,25 +128,28 @@ func readHeader(c net.Conn) (*Conn, error) {
 		return nil, fmt.Errorf("version %d", v)
 	}
 	cmd, family := fixed[12]&0x0f, fixed[13]
-	size := int(binary.BigEndian.Uint16(fixed[14:]))
-	var ipLen int
-	switch {
-	case cmd == cmdLocal:
-		_, err := io.CopyN(io.Discard, c, int64(size))
+	length := int(binary.BigEndian.Uint16(fixed[14:]))
+	switch cmd {
+	case cmdLocal:
+		_, err := io.CopyN(io.Discard, c, int64(length))
 		return &Conn{Conn: c, client: c.RemoteAddr()}, err
-	case cmd != cmdProxy:
+	case cmdProxy:
+	default:
 		return nil, fmt.Errorf("unknown command %#x", cmd)
-	case family == tcp4:
+	}
+	var ipLen int
+	switch family {
+	case tcp4:
 		ipLen = 4
-	case family == tcp6:
+	case tcp6:
 		ipLen = 16
 	default:
 		return nil, fmt.Errorf("unsupported address family %#x", family)
 	}
-	if size < 2*ipLen+4 {
-		return nil, fmt.Errorf("address block of %d bytes is too short", size)
+	if length < 2*ipLen+4 {
+		return nil, fmt.Errorf("address block of %d bytes is too short", length)
 	}
-	block := make([]byte, size) // addresses, then TLVs, which are not needed
+	block := make([]byte, length) // addresses, then TLVs, which are not needed
 	if _, err := io.ReadFull(c, block); err != nil {
 		return nil, err
 	}
@@ -137,6 +159,7 @@ func readHeader(c net.Conn) (*Conn, error) {
 	return &Conn{Conn: c, client: net.TCPAddrFromAddrPort(src), dst: dst.String()}, nil
 }
 
+// ip returns the address in b, with an IPv4-mapped IPv6 address unmapped to IPv4.
 func ip(b []byte) netip.Addr {
 	a, _ := netip.AddrFromSlice(b)
 	return a.Unmap()

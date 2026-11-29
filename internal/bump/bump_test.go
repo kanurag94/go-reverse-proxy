@@ -27,9 +27,9 @@ func only(names ...string) func(string) bool {
 }
 
 // handshake connects to a bumping server as name, trusting only ca, offering protos.
-func handshake(t *testing.T, ca *bump.CA, allowed func(string) bool, name string, protos ...string) (*tls.Conn, error) {
+func handshake(t *testing.T, ca *bump.CA, bumps func(string) bool, name string, protos ...string) (*tls.Conn, error) {
 	t.Helper()
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", ca.TLSConfig(allowed))
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", ca.TLSConfig(bumps))
 	if err != nil {
 		t.Fatal(err)
 	}

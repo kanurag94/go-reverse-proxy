@@ -101,12 +101,12 @@ func TestTunnelCredentialCannotBeFaked(t *testing.T) {
 
 func TestPassesThroughOtherHosts(t *testing.T) {
 	p := start(t)
-	real := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "real") }))
-	defer real.Close()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "real") }))
+	defer origin.Close()
 	realRoots := x509.NewCertPool()
-	realRoots.AddCert(real.Certificate())
-	if got := through(t, p, real.URL+"/", "launch-1", realRoots, true, nil); got != "real" {
-		t.Errorf("got %q, want the real server's answer", got)
+	realRoots.AddCert(origin.Certificate())
+	if got := through(t, p, origin.URL+"/", "launch-1", realRoots, true, nil); got != "real" {
+		t.Errorf("got %q, want the origin server's answer", got)
 	}
 }
 
@@ -180,21 +180,21 @@ func TestNoTunnelCredentialMeansNone(t *testing.T) {
 
 func TestWithoutCANothingIsBumped(t *testing.T) {
 	ln := serve(t, intercept.New(nil, func(string) bool { return true }), http.NotFoundHandler())
-	real := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "real") }))
-	defer real.Close()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "real") }))
+	defer origin.Close()
 	realRoots := x509.NewCertPool()
-	realRoots.AddCert(real.Certificate())
+	realRoots.AddCert(origin.Certificate())
 	tr := &http.Transport{
 		Proxy:             http.ProxyURL(&neturl.URL{Scheme: "http", Host: ln.Addr().String()}),
 		TLSClientConfig:   &tls.Config{ServerName: "example.com", RootCAs: realRoots}, // a name, so SNI is sent
 		ForceAttemptHTTP2: true,
 	}
-	res, err := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Get(real.URL + "/")
+	res, err := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Get(origin.URL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
 	if b, _ := io.ReadAll(res.Body); string(b) != "real" {
-		t.Errorf("got %q, want the real server's answer", b)
+		t.Errorf("got %q, want the origin server's answer", b)
 	}
 }

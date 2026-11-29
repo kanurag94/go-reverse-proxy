@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -13,40 +14,50 @@ import (
 const (
 	leafLifetime = 24 * time.Hour
 	renewBefore  = time.Hour // mint a new leaf once the cached one is this close to expiry
-	backdate     = time.Hour // for clients whose clock is a little behind
 )
 
-// TLSConfig terminates TLS for the names allowed reports, minting a leaf for each;
-// any other name fails the handshake. ALPN offers h2 then http/1.1; a client
-// offering neither is refused, as crypto/tls does when no protocol is shared.
-func (c *CA) TLSConfig(allowed func(name string) bool) *tls.Config {
+// NextProtos is the ALPN list a bumped connection offers, in order of preference.
+var NextProtos = []string{"h2", "http/1.1"}
+
+// TLSConfig returns a config that terminates TLS for the names bumps reports,
+// minting a leaf for each. Any other name fails the handshake. ALPN offers
+// NextProtos, and a client offering none of them is refused, as crypto/tls does
+// when no protocol is shared.
+func (c *CA) TLSConfig(bumps func(name string) bool) *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"h2", "http/1.1"},
+		NextProtos: slices.Clone(NextProtos),
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			name := strings.ToLower(strings.TrimSuffix(hello.ServerName, "."))
-			if name == "" || !allowed(name) {
-				return nil, fmt.Errorf("bump: %q is not a configured domain", hello.ServerName)
+			name := ServerName(hello.ServerName)
+			if name == "" || !bumps(name) {
+				return nil, fmt.Errorf("bump: %q is not a configured name", hello.ServerName)
 			}
 			return c.leaf(name)
 		},
 	}
 }
 
+// ServerName returns the SNI value s normalized for matching, in lower case and
+// without a trailing dot.
+func ServerName(s string) string {
+	return strings.ToLower(strings.TrimSuffix(s, "."))
+}
+
 // leaf returns name's cached certificate while it is fresh, and mints a new one
-// otherwise. Minting holds the lock: it takes about a millisecond, and names are few.
+// otherwise. It returns an error if minting fails. Minting holds the lock, which
+// is acceptable because it takes about a millisecond and names are few.
 func (c *CA) leaf(name string) (*tls.Certificate, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if l := c.leaves[name]; l != nil && c.now().Before(l.Leaf.NotAfter.Add(-renewBefore)) {
-		return l, nil
+	if cert := c.leaves[name]; cert != nil && c.now().Before(cert.Leaf.NotAfter.Add(-renewBefore)) {
+		return cert, nil
 	}
-	l, err := c.mint(name)
+	cert, err := c.mint(name)
 	if err != nil {
 		return nil, err
 	}
-	c.leaves[name] = l
-	return l, nil
+	c.leaves[name] = cert
+	return cert, nil
 }
 
 // mint signs a leaf for name. The CA is the root clients trust, so the leaf alone
@@ -63,7 +74,8 @@ func (c *CA) mint(name string) (*tls.Certificate, error) {
 	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: c.leafKey, Leaf: leaf}, nil
 }
 
-// leafTemplate is a server certificate for name alone, valid for leafLifetime.
+// leafTemplate returns the template for a server certificate for name alone,
+// valid for leafLifetime from now.
 func leafTemplate(name string, now time.Time) *x509.Certificate {
 	return &x509.Certificate{
 		SerialNumber: serial(),

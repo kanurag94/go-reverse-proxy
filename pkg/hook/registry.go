@@ -7,7 +7,8 @@ var (
 	registry = make(map[string]ConfigFactory)
 )
 
-// Register makes a plugin available under name. It panics if name is taken.
+// Register makes plugin f available under name, which a listener's hooks list
+// refers to. Call it from an init function. It panics if name is taken.
 func Register(name string, f ConfigFactory) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -17,7 +18,7 @@ func Register(name string, f ConfigFactory) {
 	registry[name] = f
 }
 
-// Lookup returns the plugin registered under name.
+// Lookup returns the plugin registered under name, and whether there is one.
 func Lookup(name string) (ConfigFactory, bool) {
 	mu.Lock()
 	defer mu.Unlock()
