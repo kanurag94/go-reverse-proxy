@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -234,4 +235,26 @@ func TestHeadWaiterIsNotStored(t *testing.T) {
 	if rec := do(h, http.MethodGet, "/a"); rec.Body.String() != "hello" {
 		t.Errorf("GET got %q; want hello, not the HEAD's empty body", rec.Body)
 	}
+}
+
+func TestOversizedCopyReleasesWaitersAtOnce(t *testing.T) {
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	h, _, calls := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		io.WriteString(w, strings.Repeat("x", 2000)) // over setup's 1 KiB limit: no copy will be stored
+		http.NewResponseController(w).Flush()
+		<-release
+	})
+
+	const n = 5
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() { do(h, http.MethodGet, "/a") })
+	}
+	eventually(t, "every request to reach the upstream while the leader still streams",
+		func() bool { return calls.Load() == n })
+	unblock()
+	waitAll(t, &wg)
 }

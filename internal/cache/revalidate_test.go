@@ -182,3 +182,76 @@ func TestRevalidationAsksOnlyOurQuestion(t *testing.T) {
 			sent.Get("If-None-Match"), sent.Get("If-Modified-Since"))
 	}
 }
+
+func TestChangedResponseStreamsThroughRevalidation(t *testing.T) {
+	version := "1"
+	h, clk, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"`+version+`"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("ETag", `"`+version+`"`)
+		if version == "2" { // a response with trailers is not stored, so only the changed one has them
+			w.Header().Set("Trailer", "X-Checksum")
+		}
+		io.WriteString(w, "v"+version)
+		http.NewResponseController(w).Flush()
+		w.Header().Set("X-Checksum", "abc")
+	})
+	do(h, http.MethodGet, "/a")
+	clk.add(60 * time.Second)
+	version = "2"
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/a", nil))
+	if rec.Body.String() != "v2" || !rec.Flushed || rec.Result().Trailer.Get("X-Checksum") != "abc" {
+		t.Errorf("got %q, flushed %v, trailer %q; want the changed response streamed with its trailer",
+			rec.Body, rec.Flushed, rec.Result().Trailer.Get("X-Checksum"))
+	}
+}
+
+func TestRevalidationWriterUnwraps(t *testing.T) {
+	c := &capture{ResponseWriter: httptest.NewRecorder()}
+	if got := (&revalidationWriter{next: c}).Unwrap(); got != c {
+		t.Errorf("Unwrap = %v, want the capture it writes to", got)
+	}
+}
+
+func TestHeadersAfterANotModifiedDoNotLeak(t *testing.T) {
+	h, clk, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "" {
+			w.WriteHeader(http.StatusNotModified)
+			w.Header().Set("X-Late", "1")
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		cacheable("hello")(w, r)
+	})
+	do(h, http.MethodGet, "/a")
+	clk.add(60 * time.Second)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/a", nil))
+	if rec.Header().Get("X-Late") != "" {
+		t.Error("a header the upstream set after its 304 reached the client")
+	}
+}
+
+func TestRevalidationAnsweredWithoutAWriteKeepsItsHeaders(t *testing.T) {
+	h, clk, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "" {
+			w.Header().Set("Cache-Control", "max-age=60")
+			w.Header().Set("X-New", "yes") // then returns without writing: a 200 with no body
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		cacheable("hello")(w, r)
+	})
+	do(h, http.MethodGet, "/a")
+	clk.add(60 * time.Second)
+
+	if rec := do(h, http.MethodGet, "/a"); rec.Code != http.StatusOK || rec.Header().Get("X-New") != "yes" {
+		t.Errorf("got %d, X-New %q; want the upstream's 200 with the headers it set", rec.Code, rec.Header().Get("X-New"))
+	}
+}

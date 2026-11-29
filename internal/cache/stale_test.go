@@ -256,12 +256,63 @@ func TestBackgroundRefreshSkipsAReplacedCopy(t *testing.T) {
 		cacheableFor("max-age=60, stale-while-revalidate=30")(w, r)
 	})
 	do(h, http.MethodGet, "/a")
-	old := h.store.get(key)
+	old, _ := h.lookup(key, httptest.NewRequest(http.MethodGet, "/a", nil), h.now())
 	clk.add(70 * time.Second)
 	do(h, http.MethodGet, "/a", "Cache-Control", "no-cache") // stores a newer copy
 
-	h.refreshInBackground(httptest.NewRequest(http.MethodGet, "/a", nil), key, old)
+	h.revalidateInBackground(httptest.NewRequest(http.MethodGet, "/a", nil), key, old)
 	if flightFor(h, key) != nil {
 		t.Error("a refresh started for a copy that was already replaced")
 	}
+}
+
+func TestStalenessCountsTheAgeItArrivedWith(t *testing.T) {
+	tests := []struct {
+		after time.Duration
+		want  string
+	}{
+		{15 * time.Second, "go-reverse-proxy; hit; ttl=-25"}, // 70s old on arrival, 85s now: 25s past its 60s
+		{25 * time.Second, "go-reverse-proxy; fwd=stale"},    // 35s past: beyond stale-while-revalidate=30
+	}
+	for _, tt := range tests {
+		h, clk, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "max-age=60, stale-while-revalidate=30")
+			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("Age", "70")
+			io.WriteString(w, "hello")
+		})
+		do(h, http.MethodGet, "/a")
+		clk.add(tt.after)
+		if rec := do(h, http.MethodGet, "/a"); cacheStatus(rec) != tt.want {
+			t.Errorf("after %v: Cache-Status %q, want %q", tt.after, cacheStatus(rec), tt.want)
+		}
+	}
+}
+
+func TestWaiterOnABackgroundRevalidationIsReleasedEarly(t *testing.T) {
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var refreshing atomic.Bool
+	h, clk, calls := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Vary", "Accept-Language")
+		if refreshing.Load() && r.Header.Get("Accept-Language") == "en" {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NewResponseController(w).Flush()
+			<-release
+			return
+		}
+		cacheableFor("max-age=60, stale-while-revalidate=30")(w, r)
+	})
+	do(h, http.MethodGet, "/a", "Accept-Language", "en")
+	clk.add(70 * time.Second)
+	refreshing.Store(true)
+	do(h, http.MethodGet, "/a", "Accept-Language", "en") // served stale; the background revalidation holds the key's flight
+	eventually(t, "the background revalidation to reach the upstream", func() bool { return calls.Load() == 2 })
+
+	var wg sync.WaitGroup
+	wg.Go(func() { do(h, http.MethodGet, "/a", "Accept-Language", "fr") })
+	eventually(t, "fr to be released and fetch for itself", func() bool { return calls.Load() == 3 })
+	unblock()
+	waitAll(t, &wg)
 }

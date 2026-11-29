@@ -37,14 +37,14 @@ func (c trickle) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func TestReadHelloGetsSNIAndALPN(t *testing.T) {
+func TestPeekClientHelloGetsSNIAndALPN(t *testing.T) {
 	conn, _ := client(t, &tls.Config{ServerName: "API.example.test.", NextProtos: []string{"h2", "http/1.1"}}, same)
-	h, _, err := readHello(conn, 5*time.Second)
+	h, _, err := peekClientHello(conn, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h.sni != "api.example.test" || !slices.Equal(h.protos, []string{"h2", "http/1.1"}) {
-		t.Errorf("hello = %+v, want sni api.example.test (lowercase, no trailing dot) and h2, http/1.1", h)
+	if h.sni != "api.example.test" || !slices.Equal(h.alpn, []string{"h2", "http/1.1"}) {
+		t.Errorf("clientHello = %+v, want sni api.example.test (lowercase, no trailing dot) and h2, http/1.1", h)
 	}
 }
 
@@ -59,7 +59,7 @@ func TestReplayCompletesTheRealHandshake(t *testing.T) {
 	roots.AddCert(ca.Cert())
 	for label, wrap := range map[string]func(net.Conn) net.Conn{"whole": same, "trickled": func(c net.Conn) net.Conn { return trickle{c} }} {
 		conn, done := client(t, &tls.Config{ServerName: "api.example.test", RootCAs: roots}, wrap)
-		_, replay, err := readHello(conn, 5*time.Second)
+		_, replay, err := peekClientHello(conn, 5*time.Second)
 		if err != nil {
 			t.Fatalf("%s: %v", label, err)
 		}
@@ -70,12 +70,12 @@ func TestReplayCompletesTheRealHandshake(t *testing.T) {
 	}
 }
 
-func TestReadHelloPassesNonTLS(t *testing.T) {
+func TestPeekClientHelloPassesNonTLS(t *testing.T) {
 	s, c := net.Pipe()
 	defer s.Close()
 	defer c.Close()
 	go io.WriteString(c, "GET / HTTP/1.1\r\n\r\n")
-	h, replay, err := readHello(s, 5*time.Second)
+	h, replay, err := peekClientHello(s, 5*time.Second)
 	if err != nil || h.sni != "" {
 		t.Fatalf("hello %+v, err %v; want an empty hello and no error", h, err)
 	}
@@ -85,12 +85,28 @@ func TestReadHelloPassesNonTLS(t *testing.T) {
 	}
 }
 
-func TestReadHelloGivesUpOnSilence(t *testing.T) {
+func TestPeekClientHelloGivesUpOnAStalledHello(t *testing.T) {
 	s, c := net.Pipe()
 	defer s.Close()
 	defer c.Close()
-	if _, _, err := readHello(s, 50*time.Millisecond); err == nil {
-		t.Error("readHello returned without a hello or a timeout")
+	go c.Write([]byte{0x16}) // the first byte of a TLS record, then nothing
+	if _, _, err := peekClientHello(s, 50*time.Millisecond); err == nil {
+		t.Error("peekClientHello returned without a hello or a timeout")
+	}
+}
+
+func TestSilentClientGivesAnEmptyHello(t *testing.T) {
+	s, c := net.Pipe()
+	defer s.Close()
+	defer c.Close()
+	h, replay, err := peekClientHello(s, 50*time.Millisecond)
+	if err != nil || h.sni != "" || replay == nil {
+		t.Fatalf("hello %+v, replay %v, err %v; want an empty hello: the server may be the one to speak first", h, replay, err)
+	}
+	go c.Write([]byte("late"))
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(replay, buf); err != nil || string(buf) != "late" {
+		t.Errorf("read %q, %v; want what the client sends later, untouched", buf, err)
 	}
 }
 
@@ -104,7 +120,7 @@ func TestDeadlineIsClearedAfterTheHello(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(ca.Cert())
 	conn, _ := client(t, &tls.Config{ServerName: "api.example.test", RootCAs: roots}, same)
-	_, replay, err := readHello(conn, 50*time.Millisecond)
+	_, replay, err := peekClientHello(conn, 50*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}

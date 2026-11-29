@@ -82,7 +82,7 @@ func BenchmarkStoreGet(b *testing.B) {
 	keys := make([]string, 1000)
 	for i := range keys {
 		keys[i] = fmt.Sprintf("api example.com/%d", i)
-		s.put(keys[i], &entry{body: []byte(kib)})
+		set(s, keys[i], stored(kib))
 	}
 	var n atomic.Int64
 	b.RunParallel(func(pb *testing.PB) {

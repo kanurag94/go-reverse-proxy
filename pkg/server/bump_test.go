@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"crypto/tls"
@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/kanurag94/go-reverse-proxy/internal/accesslog"
-	"github.com/kanurag94/go-reverse-proxy/internal/router"
 	"github.com/kanurag94/go-reverse-proxy/pkg/config"
 )
 
@@ -42,12 +41,12 @@ func bumping(t *testing.T, endpoint, caFile string) (string, *x509.CertPool) {
 	if caFile != "" {
 		u.TLS = &config.UpstreamTLS{CAFile: caFile}
 	}
-	snap, err := router.Build(&config.Config{Listeners: []config.Listener{l}, Upstreams: []config.Upstream{u}}, nil)
+	snap, err := buildSnapshot(&config.Config{Listeners: []config.Listener{l}, Upstreams: []config.Upstream{u}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	live := router.NewLive(snap)
-	h, _ := live.Handler(l.Name)
+	live := newLive(snap)
+	h, _ := live.handler(l.Name)
 	addr := serveListener(t, l, live, accesslog.New(h))
 	pemBytes, _ := os.ReadFile(filepath.Join(caDir, "ca.pem"))
 	roots := x509.NewCertPool()

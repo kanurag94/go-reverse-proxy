@@ -2,83 +2,51 @@ package cache
 
 import (
 	"container/list"
-	"net/http"
 	"sync"
-	"sync/atomic"
-	"time"
 )
 
-// entry is one stored response; or only a mark that the last response for its
-// key could not be stored; or an index saying its key's responses vary. It is
-// never modified after put, so a hit can read it without holding the store's lock.
-type entry struct {
-	uncacheable bool     // a mark: only storedAt and vary are set
-	varyOn      []string // an index: the request headers its key's responses vary on
-	generation  uint64   // an index: names its variants, unique in the store
-
-	status     int
-	header     http.Header
-	body       []byte
-	vary       http.Header // the request's values of the headers named in Vary
-	storedAt   time.Time
-	freshFor   time.Duration
-	initialAge time.Duration
-}
-
-func (e *entry) size(key string) int64 {
-	return int64(len(key)+len(e.body)) + headerSize(e.header) + headerSize(e.vary)
-}
-
-func headerSize(h http.Header) int64 {
-	var n int
-	for k, vs := range h {
-		n += len(k)
-		for _, v := range vs {
-			n += len(v)
-		}
-	}
-	return int64(n)
-}
-
-// Store is an LRU of responses bounded by total bytes. One Store is shared by
-// every cache layer and survives config reloads.
+// Store holds cache entries in memory, up to a total size in bytes, evicting the
+// least recently used first. One Store is shared by every Handler and outlives
+// config reloads.
 type Store struct {
 	mu        sync.Mutex
-	max       int64
-	maxObject int64
+	max       int64 // the most bytes all entries may take together
+	maxObject int64 // the largest response body, in bytes, worth keeping a copy of
 	used      int64
-	items     map[string]*list.Element
-	lru       *list.List // front is the most recently used
-
-	generations atomic.Uint64 // numbers vary indexes
-	evictions   uint64        // under mu
+	entries   map[string]*list.Element // by key, each element holding an *item
+	lru       *list.List               // front is the most recently used
+	evictions uint64
 
 	statsMu sync.Mutex
 	counts  map[string]Counts // by upstream
 }
 
+// item is one key's place in the store.
 type item struct {
 	key   string
 	entry *entry
 	size  int64
 }
 
-// NewStore holds up to maxBytes of responses, none larger than maxObjectBytes,
-// evicting the least recently used first.
+// NewStore returns a Store that holds up to maxBytes, keeping no response whose
+// body is larger than maxObjectBytes.
 func NewStore(maxBytes, maxObjectBytes int64) *Store {
 	return &Store{
 		max:       maxBytes,
 		maxObject: min(maxObjectBytes, maxBytes),
-		items:     make(map[string]*list.Element),
+		entries:   make(map[string]*list.Element),
 		lru:       list.New(),
 		counts:    make(map[string]Counts),
 	}
 }
 
+// get returns key's entry and marks it recently used. It returns nil if key has
+// no entry. The entry may be read after get returns, because entries are never
+// modified once stored.
 func (s *Store) get(key string) *entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	el, ok := s.items[key]
+	el, ok := s.entries[key]
 	if !ok {
 		return nil
 	}
@@ -86,36 +54,53 @@ func (s *Store) get(key string) *entry {
 	return el.Value.(*item).entry
 }
 
-func (s *Store) put(key string, e *entry) bool {
-	size := e.size(key)
-	if size > s.maxObject {
-		return false
-	}
+// update replaces key's entry with what change returns when given the current
+// entry, or nil if there is none. It then evicts the least recently used entries
+// until everything fits.
+// A nil result removes the key, and so does one larger than the whole store.
+// change runs under the store's lock and must not modify the entry it is given.
+func (s *Store) update(key string, change func(old *entry) *entry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if el, ok := s.items[key]; ok {
+	var old *entry
+	el, ok := s.entries[key]
+	if ok {
+		old = el.Value.(*item).entry
 		s.remove(el)
 	}
-	s.items[key] = s.lru.PushFront(&item{key: key, entry: e, size: size})
+	e := change(old)
+	if e == nil {
+		return
+	}
+	size := e.size(key)
+	if size > s.max {
+		return
+	}
+	s.entries[key] = s.lru.PushFront(&item{key: key, entry: e, size: size})
 	s.used += size
-	for s.used > s.max { // ends before reaching the new item: size <= maxObject <= max
+	for s.used > s.max { // stops before the new item, which fits on its own
 		s.remove(s.lru.Back())
 		s.evictions++
 	}
-	return true
 }
 
+// delete removes key's entry, if any.
 func (s *Store) delete(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if el, ok := s.items[key]; ok {
+	if el, ok := s.entries[key]; ok {
 		s.remove(el)
 	}
 }
 
-// remove unlinks el; the caller holds mu.
+// objectLimit returns the largest response body, in bytes, worth keeping a copy of.
+func (s *Store) objectLimit() int64 {
+	return s.maxObject
+}
+
+// remove takes el out of the store. The caller must hold s.mu.
 func (s *Store) remove(el *list.Element) {
 	it := s.lru.Remove(el).(*item)
-	delete(s.items, it.key)
+	delete(s.entries, it.key)
 	s.used -= it.size
 }

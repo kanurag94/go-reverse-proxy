@@ -190,3 +190,50 @@ func TestVariantIsRefreshedInBackground(t *testing.T) {
 		t.Errorf("upstream called %d times; want 2", calls.Load())
 	}
 }
+
+func TestVaryOrderDoesNotMatter(t *testing.T) {
+	order := "Accept-Language, Accept-Encoding"
+	h, _, calls := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Vary", order)
+		cacheable(r.Header.Get("Accept-Language"))(w, r)
+	})
+	do(h, http.MethodGet, "/a", "Accept-Language", "en")
+	order = "accept-encoding,accept-language"
+	do(h, http.MethodGet, "/a", "Accept-Language", "fr")
+
+	if rec := do(h, http.MethodGet, "/a", "Accept-Language", "en"); rec.Body.String() != "en" || calls.Load() != 2 {
+		t.Errorf("got %q after %d calls; want en still stored: the same headers in another order", rec.Body, calls.Load())
+	}
+}
+
+func TestChangedVaryDropsTheOldVariants(t *testing.T) {
+	on := "Accept-Language"
+	h, clk, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Vary", on)
+		cacheable("by "+on)(w, r)
+	})
+	do(h, http.MethodGet, "/a", "Accept-Language", "en")
+	do(h, http.MethodGet, "/a", "Accept-Language", "fr")
+	clk.add(60 * time.Second)
+	on = "Accept-Encoding"
+	do(h, http.MethodGet, "/a", "Accept-Language", "en")
+
+	if e := h.store.get(key); len(e.variants) != 1 {
+		t.Errorf("%d variants stored; want 1: copies that vary on the old headers can never be found again", len(e.variants))
+	}
+}
+
+func TestAcceptEncodingSpellingsShareAVariant(t *testing.T) {
+	h, _, calls := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Vary", "Accept-Encoding")
+		cacheable("encoded")(w, r)
+	})
+	for _, ae := range []string{"gzip, br", "br,gzip", "BR, GZIP"} {
+		do(h, http.MethodGet, "/a", "Accept-Encoding", ae)
+	}
+	do(h, http.MethodGet, "/a", "Accept-Encoding", "gzip")
+
+	if calls.Load() != 2 {
+		t.Errorf("upstream called %d times; want 2: the same encodings in any order or case are one variant, gzip alone another", calls.Load())
+	}
+}

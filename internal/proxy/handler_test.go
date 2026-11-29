@@ -18,11 +18,11 @@ func proxyTo(t *testing.T, upstreamURL string) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return proxy.New(upstream.NewEndpoint(u, http.DefaultTransport))
+	return proxy.New(upstream.NewEndpoint(u, http.DefaultTransport.(*http.Transport)))
 }
 
 func TestForwardsRequestAndResponse(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("Got-Method", r.Method)
 		w.Header().Set("Got-Body", string(body))
@@ -31,8 +31,8 @@ func TestForwardsRequestAndResponse(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		io.WriteString(w, "created")
 	}))
-	defer backend.Close()
-	front := httptest.NewServer(proxyTo(t, backend.URL))
+	defer upstreamServer.Close()
+	front := httptest.NewServer(proxyTo(t, upstreamServer.URL))
 	defer front.Close()
 
 	res, err := http.Post(front.URL+"/items", "text/plain", strings.NewReader("hello"))
@@ -63,13 +63,13 @@ func TestForwardsRequestAndResponse(t *testing.T) {
 }
 
 func TestDoesNotFollowRedirects(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/elsewhere", http.StatusFound)
 	}))
-	defer backend.Close()
+	defer upstreamServer.Close()
 
 	rec := httptest.NewRecorder()
-	proxyTo(t, backend.URL).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/old", nil))
+	proxyTo(t, upstreamServer.URL).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/old", nil))
 
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/elsewhere" {
 		t.Errorf("got %d Location %q, want 302 to /elsewhere", rec.Code, rec.Header().Get("Location"))
@@ -77,11 +77,11 @@ func TestDoesNotFollowRedirects(t *testing.T) {
 }
 
 func TestUnreachableUpstreamIs502(t *testing.T) {
-	backend := httptest.NewServer(http.NotFoundHandler())
-	backend.Close()
+	upstreamServer := httptest.NewServer(http.NotFoundHandler())
+	upstreamServer.Close()
 
 	rec := httptest.NewRecorder()
-	proxyTo(t, backend.URL).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	proxyTo(t, upstreamServer.URL).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 
 	if rec.Code != http.StatusBadGateway {
 		t.Errorf("status = %d, want 502", rec.Code)

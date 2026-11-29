@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -30,7 +31,7 @@ const validJSON = `{
   "upstreams": [
     {"name": "api", "endpoints": ["http://127.0.0.1:9001"],
      "cache": {"enabled": true, "private_headers": ["X-Api-Key"]}},
-    {"name": "api-v1", "policy": "failover", "endpoints": ["http://127.0.0.1:9002", "http://127.0.0.1:9003"],
+    {"name": "api-v1", "lb_policy": "failover", "endpoints": ["http://127.0.0.1:9002", "http://127.0.0.1:9003"],
      "health": {"max_failures": 3, "eject_duration": "30s"},
      "timeouts": {"connect": "2s", "response_header": "10m"},
      "retries": {"attempts": 3}}
@@ -58,7 +59,7 @@ func TestLoadValid(t *testing.T) {
 	if r := l.Hosts[0].Routes[1]; r.Prefix != "/" || r.Upstream != "api" {
 		t.Errorf("route = %+v", r)
 	}
-	if u := cfg.Upstreams[1]; u.Name != "api-v1" || u.Policy != "failover" || len(u.Endpoints) != 2 {
+	if u := cfg.Upstreams[1]; u.Name != "api-v1" || u.LBPolicy != "failover" || len(u.Endpoints) != 2 {
 		t.Errorf("upstream = %+v", u)
 	}
 	if c := cfg.Cache; c == nil || c.MaxSize != 1<<20 || c.MaxResponseSize != 1<<16 {
@@ -88,7 +89,7 @@ func TestLoadErrors(t *testing.T) {
 		{"unknown field", `{"listeners": [], "upstrem": {}}`, `unknown field "upstrem"`},
 		{"trailing data", `{"listeners": []} {}`, "data after the top-level object"},
 		{"truncated", `{"listeners": [`, "unexpected EOF"},
-		{"duration as a number", `{"upstreams": [{"timeouts": {"connect": 5}}]}`, `duration must be a string like "10s"`},
+		{"duration as a number", `{"upstreams": [{"timeouts": {"connect": 5}}]}`, `must be a string like "10s"`},
 		{"duration not parsable", `{"upstreams": [{"timeouts": {"connect": "soon"}}]}`, `invalid duration "soon"`},
 	}
 	for _, tt := range tests {
@@ -105,5 +106,17 @@ func TestLoadMissingFile(t *testing.T) {
 	_, err := config.Load(filepath.Join(t.TempDir(), "missing.json"))
 	if !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("err = %v, want fs.ErrNotExist", err)
+	}
+}
+
+func TestDurationRoundTrips(t *testing.T) {
+	in := config.Duration(90 * time.Second)
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out config.Duration
+	if err := json.Unmarshal(b, &out); err != nil || out != in || string(b) != `"1m30s"` {
+		t.Errorf("marshalled %s, read back %v, %v; want \"1m30s\" and the same duration", b, time.Duration(out), err)
 	}
 }

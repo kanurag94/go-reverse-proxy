@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// upgrader is a backend that switches to protocol and then echoes every byte back.
+// upgrader is an upstream that switches to protocol and then echoes every byte back.
 // It sends the request headers it saw to seen, if given.
 func upgrader(t *testing.T, protocol string, seen chan<- http.Header) string {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -73,27 +73,27 @@ func TestForwardsUpgradeRequestHeaders(t *testing.T) {
 	defer front.Close()
 	handshake(t, front.URL, "Connection: keep-alive, Upgrade\r\nKeep-Alive: timeout=5\r\nUpgrade: echo\r\n")
 
-	h := <-seen
-	if h.Get("Connection") != "Upgrade" || h.Get("Upgrade") != "echo" {
-		t.Errorf("upstream got Connection %q, Upgrade %q; want the upgrade forwarded", h.Get("Connection"), h.Get("Upgrade"))
+	hdr := <-seen
+	if hdr.Get("Connection") != "Upgrade" || hdr.Get("Upgrade") != "echo" {
+		t.Errorf("upstream got Connection %q, Upgrade %q; want the upgrade forwarded", hdr.Get("Connection"), hdr.Get("Upgrade"))
 	}
-	if _, ok := h["Keep-Alive"]; ok {
+	if _, ok := hdr["Keep-Alive"]; ok {
 		t.Error("Keep-Alive reached the upstream; other hop-by-hop headers must still be removed")
 	}
 }
 
 func TestDeclinedUpgradeIsANormalResponse(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "plain")
 	}))
-	defer backend.Close()
-	front := httptest.NewServer(proxyTo(t, backend.URL))
+	defer upstreamServer.Close()
+	front := httptest.NewServer(proxyTo(t, upstreamServer.URL))
 	defer front.Close()
 	_, _, res := handshake(t, front.URL, upgradeEcho)
 
 	body, _ := io.ReadAll(res.Body)
 	if res.StatusCode != http.StatusOK || string(body) != "plain" {
-		t.Errorf("response = %d %q, want the backend's plain 200", res.StatusCode, body)
+		t.Errorf("response = %d %q, want the upstream's plain 200", res.StatusCode, body)
 	}
 }
 
@@ -108,14 +108,14 @@ func TestUpgradeToAnotherProtocolIs502(t *testing.T) {
 }
 
 func TestUpstreamCloseEndsTheTunnel(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, brw, _ := http.NewResponseController(w).Hijack()
 		brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
 		brw.Flush()
 		conn.Close()
 	}))
-	defer backend.Close()
-	front := httptest.NewServer(proxyTo(t, backend.URL))
+	defer upstreamServer.Close()
+	front := httptest.NewServer(proxyTo(t, upstreamServer.URL))
 	defer front.Close()
 	_, br, _ := handshake(t, front.URL, upgradeEcho)
 

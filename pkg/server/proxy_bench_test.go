@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"io"
@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/kanurag94/go-reverse-proxy/internal/cache"
-	"github.com/kanurag94/go-reverse-proxy/internal/router"
 	"github.com/kanurag94/go-reverse-proxy/pkg/config"
 )
 
@@ -62,11 +61,11 @@ func proxyFor(b *testing.B, endpoint string, cached bool) http.Handler {
 	if err != nil {
 		b.Fatal(err)
 	}
-	snap, err := router.Build(cfg, cache.NewStore(cfg.CacheLimits()))
+	snap, err := buildSnapshot(cfg, cache.NewStore(cfg.CacheLimits()))
 	if err != nil {
 		b.Fatal(err)
 	}
-	h, err := router.NewLive(snap).Handler("public")
+	h, err := newLive(snap).handler("public")
 	if err != nil {
 		b.Fatal(err)
 	}

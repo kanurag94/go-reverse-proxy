@@ -3,6 +3,7 @@ package cache
 import (
 	"maps"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -87,7 +88,7 @@ func TestCountsSurviveANewHandler(t *testing.T) {
 func TestStatsReportContentsAndEvictions(t *testing.T) {
 	s := NewStore(100, 100)
 	for _, k := range []string{"a", "b", "c"} {
-		s.put(k, &entry{body: make([]byte, 40)})
+		set(s, k, stored(strings.Repeat("x", 40)))
 	}
 	got := s.Stats()
 	if got.Entries != 2 || got.Bytes != 82 || got.Evictions != 1 {
@@ -123,4 +124,25 @@ func TestCountsAWaiterThatFetchesItself(t *testing.T) {
 	waitAll(t, &wg)
 
 	wantCounts(t, h, Counts{"uri-miss": 1, "stored": 2, "coalesced": 1, "vary-miss": 1})
+}
+
+func TestStatsCountKeysNotVariants(t *testing.T) {
+	h, _, _ := setup(t, byLanguage)
+	do(h, http.MethodGet, "/a", "Accept-Language", "en")
+	do(h, http.MethodGet, "/a", "Accept-Language", "fr")
+
+	if got := h.store.Stats().Entries; got != 1 {
+		t.Errorf("entries = %d, want 1: both languages live in the one entry for /a", got)
+	}
+}
+
+func TestNoLongerStorableLeavesNoEntry(t *testing.T) {
+	h, clk, _ := setup(t, versioned("hello", map[string]string{"Cache-Control": "no-store"}))
+	do(h, http.MethodGet, "/a")
+	clk.add(60 * time.Second)
+	do(h, http.MethodGet, "/a") // revalidated: the 304 says no-store
+
+	if st := h.store.Stats(); st.Entries != 0 || st.Bytes != 0 {
+		t.Errorf("entries %d, bytes %d; want the key gone", st.Entries, st.Bytes)
+	}
 }

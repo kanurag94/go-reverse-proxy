@@ -1,4 +1,4 @@
-package router_test
+package server
 
 import (
 	"encoding/json"
@@ -16,19 +16,9 @@ import (
 	"time"
 
 	"github.com/kanurag94/go-reverse-proxy/internal/cache"
-	"github.com/kanurag94/go-reverse-proxy/internal/router"
 	"github.com/kanurag94/go-reverse-proxy/pkg/config"
 	"github.com/kanurag94/go-reverse-proxy/pkg/hook"
 )
-
-func backend(t *testing.T, name string) string {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, name)
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL
-}
 
 func oneRoute(address, endpoint string) *config.Config {
 	return &config.Config{
@@ -45,23 +35,23 @@ func oneRoute(address, endpoint string) *config.Config {
 	}
 }
 
-func mustBuild(t *testing.T, cfg *config.Config) *router.Snapshot {
+func mustBuild(t *testing.T, cfg *config.Config) *snapshot {
 	t.Helper()
 	return mustBuildWith(t, cfg, cache.NewStore(1<<20, 1<<16))
 }
 
-func mustBuildWith(t *testing.T, cfg *config.Config, store *cache.Store) *router.Snapshot {
+func mustBuildWith(t *testing.T, cfg *config.Config, store *cache.Store) *snapshot {
 	t.Helper()
-	s, err := router.Build(cfg, store)
+	s, err := buildSnapshot(cfg, store)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s
 }
 
-func mustHandler(t *testing.T, live *router.Live, listener string) http.Handler {
+func mustHandler(t *testing.T, live *live, listener string) http.Handler {
 	t.Helper()
-	h, err := live.Handler(listener)
+	h, err := live.handler(listener)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +73,7 @@ func TestBuildRoutesToUpstreams(t *testing.T) {
 		{Prefix: "/b", Upstream: "b"},
 		{Prefix: "/", Upstream: "up"},
 	}
-	h := mustHandler(t, router.NewLive(mustBuild(t, cfg)), "public")
+	h := mustHandler(t, newLive(mustBuild(t, cfg)), "public")
 
 	if got := get(h, "/b/x").Body.String(); got != "b" {
 		t.Errorf("/b/x went to %q, want b", got)
@@ -94,23 +84,23 @@ func TestBuildRoutesToUpstreams(t *testing.T) {
 }
 
 func TestBuildValidates(t *testing.T) {
-	if _, err := router.Build(&config.Config{}, nil); err == nil {
+	if _, err := buildSnapshot(&config.Config{}, nil); err == nil {
 		t.Fatal("Build accepted a config with no listeners")
 	}
 }
 
 func TestHandlerUnknownListener(t *testing.T) {
-	live := router.NewLive(mustBuild(t, oneRoute(":8080", backend(t, "a"))))
-	if _, err := live.Handler("nope"); err == nil {
+	live := newLive(mustBuild(t, oneRoute(":8080", backend(t, "a"))))
+	if _, err := live.handler("nope"); err == nil {
 		t.Fatal("Handler accepted an unknown listener")
 	}
 }
 
 func TestSwapChangesRouting(t *testing.T) {
-	live := router.NewLive(mustBuild(t, oneRoute(":8080", backend(t, "old"))))
+	live := newLive(mustBuild(t, oneRoute(":8080", backend(t, "old"))))
 	h := mustHandler(t, live, "public")
 
-	if err := live.Swap(mustBuild(t, oneRoute(":8080", backend(t, "new")))); err != nil {
+	if err := live.swap(mustBuild(t, oneRoute(":8080", backend(t, "new")))); err != nil {
 		t.Fatal(err)
 	}
 	if got := get(h, "/").Body.String(); got != "new" {
@@ -119,26 +109,26 @@ func TestSwapChangesRouting(t *testing.T) {
 }
 
 func TestSwapRejectsListenerChanges(t *testing.T) {
-	live := router.NewLive(mustBuild(t, oneRoute(":8080", backend(t, "old"))))
+	live := newLive(mustBuild(t, oneRoute(":8080", backend(t, "old"))))
 	h := mustHandler(t, live, "public")
 
 	moved := mustBuild(t, oneRoute(":9090", backend(t, "new")))
-	if err := live.Swap(moved); err == nil {
+	if err := live.swap(moved); err == nil {
 		t.Fatal("Swap accepted a changed listener address")
 	}
 	renamed := oneRoute(":8080", backend(t, "new"))
 	renamed.Listeners[0].Name = "other"
-	if err := live.Swap(mustBuild(t, renamed)); err == nil {
+	if err := live.swap(mustBuild(t, renamed)); err == nil {
 		t.Fatal("Swap accepted a renamed listener")
 	}
 	secured := oneRoute(":8080", backend(t, "new"))
 	secured.Listeners[0].TLS = []config.Cert{{CertFile: "a.crt", KeyFile: "a.key"}}
-	if err := live.Swap(mustBuild(t, secured)); err == nil {
+	if err := live.swap(mustBuild(t, secured)); err == nil {
 		t.Fatal("Swap accepted changed certificates; they are loaded once, at startup")
 	}
 	bumped := oneRoute(":8080", backend(t, "new"))
 	bumped.Listeners[0].Bump = &config.Bump{CADir: "ca"}
-	if err := live.Swap(mustBuild(t, bumped)); err == nil {
+	if err := live.swap(mustBuild(t, bumped)); err == nil {
 		t.Fatal("Swap accepted a changed bump CA; it is loaded once, at startup")
 	}
 	if got := get(h, "/").Body.String(); got != "old" {
@@ -154,13 +144,13 @@ func TestInFlightRequestKeepsItsSnapshot(t *testing.T) {
 		io.WriteString(w, "old")
 	}))
 	defer slow.Close()
-	live := router.NewLive(mustBuild(t, oneRoute(":8080", slow.URL)))
+	live := newLive(mustBuild(t, oneRoute(":8080", slow.URL)))
 	h := mustHandler(t, live, "public")
 
 	done := make(chan string)
 	go func() { done <- get(h, "/").Body.String() }()
 	<-arrived
-	if err := live.Swap(mustBuild(t, oneRoute(":8080", backend(t, "new")))); err != nil {
+	if err := live.swap(mustBuild(t, oneRoute(":8080", backend(t, "new")))); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
@@ -176,7 +166,7 @@ func TestInFlightRequestKeepsItsSnapshot(t *testing.T) {
 func TestConcurrentRequestsDuringSwaps(t *testing.T) {
 	a := mustBuild(t, oneRoute(":8080", backend(t, "a")))
 	b := mustBuild(t, oneRoute(":8080", backend(t, "b")))
-	live := router.NewLive(a)
+	live := newLive(a)
 	h := mustHandler(t, live, "public")
 
 	var wg sync.WaitGroup
@@ -196,7 +186,7 @@ func TestConcurrentRequestsDuringSwaps(t *testing.T) {
 		if i%2 == 1 {
 			next = b
 		}
-		if err := live.Swap(next); err != nil {
+		if err := live.swap(next); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -229,7 +219,7 @@ func TestBuildCachesOnlyEnabledUpstreams(t *testing.T) {
 			var calls atomic.Int32
 			cfg := oneRoute(":8080", countingBackend(t, &calls))
 			cfg.Upstreams[0].Cache = tt.cache
-			h := mustHandler(t, router.NewLive(mustBuild(t, cfg)), "public")
+			h := mustHandler(t, newLive(mustBuild(t, cfg)), "public")
 
 			get(h, "/a")
 			rec := get(h, "/a")
@@ -252,7 +242,7 @@ func TestBuildPassesPrivateHeaders(t *testing.T) {
 	var calls atomic.Int32
 	cfg := oneRoute(":8080", countingBackend(t, &calls))
 	cfg.Upstreams[0].Cache = &config.UpstreamCache{Enabled: true, PrivateHeaders: []string{"X-Api-Key"}}
-	h := mustHandler(t, router.NewLive(mustBuild(t, cfg)), "public")
+	h := mustHandler(t, newLive(mustBuild(t, cfg)), "public")
 
 	for range 2 {
 		req := httptest.NewRequest(http.MethodGet, "/a", nil)
@@ -270,11 +260,11 @@ func TestCacheSurvivesSwap(t *testing.T) {
 	cfg := oneRoute(":8080", countingBackend(t, &calls))
 	cfg.Upstreams[0].Cache = &config.UpstreamCache{Enabled: true}
 	store := cache.NewStore(1<<20, 1<<16)
-	live := router.NewLive(mustBuildWith(t, cfg, store))
+	live := newLive(mustBuildWith(t, cfg, store))
 	h := mustHandler(t, live, "public")
 
 	get(h, "/a")
-	if err := live.Swap(mustBuildWith(t, cfg, store)); err != nil {
+	if err := live.swap(mustBuildWith(t, cfg, store)); err != nil {
 		t.Fatal(err)
 	}
 	rec := get(h, "/a")
@@ -287,7 +277,7 @@ func TestCacheSurvivesSwap(t *testing.T) {
 func TestBuildSpreadsAcrossEndpoints(t *testing.T) {
 	cfg := oneRoute(":8080", backend(t, "a"))
 	cfg.Upstreams[0].Endpoints = append(cfg.Upstreams[0].Endpoints, backend(t, "b"))
-	h := mustHandler(t, router.NewLive(mustBuild(t, cfg)), "public")
+	h := mustHandler(t, newLive(mustBuild(t, cfg)), "public")
 
 	var got []string
 	for range 4 {
@@ -306,7 +296,7 @@ func TestBuildAppliesUpstreamTimeouts(t *testing.T) {
 	t.Cleanup(slow.Close)
 	cfg := oneRoute(":8080", slow.URL)
 	cfg.Upstreams[0].Timeouts.ResponseHeader = config.Duration(50 * time.Millisecond)
-	h := mustHandler(t, router.NewLive(mustBuild(t, cfg)), "public")
+	h := mustHandler(t, newLive(mustBuild(t, cfg)), "public")
 
 	if rec := get(h, "/"); rec.Code != http.StatusGatewayTimeout {
 		t.Errorf("status = %d, want 504 from the upstream's 50ms response_header timeout", rec.Code)
@@ -317,11 +307,11 @@ func TestBuildAppliesUpstreamHealth(t *testing.T) {
 	dead := httptest.NewServer(http.NotFoundHandler())
 	dead.Close()
 	cfg := oneRoute(":8080", dead.URL)
-	cfg.Upstreams[0].Policy = "failover"
+	cfg.Upstreams[0].LBPolicy = "failover"
 	cfg.Upstreams[0].Endpoints = append(cfg.Upstreams[0].Endpoints, backend(t, "backup"))
 	cfg.Upstreams[0].Health.MaxFailures = 2
 	cfg.Upstreams[0].Retries.Attempts = 1 // no retries: this test is about ejection alone
-	h := mustHandler(t, router.NewLive(mustBuild(t, cfg)), "public")
+	h := mustHandler(t, newLive(mustBuild(t, cfg)), "public")
 
 	var got []int
 	for range 3 {
@@ -337,7 +327,7 @@ func TestBuildRetriesOnAnotherEndpoint(t *testing.T) {
 	dead.Close()
 	cfg := oneRoute(":8080", dead.URL)
 	cfg.Upstreams[0].Endpoints = append(cfg.Upstreams[0].Endpoints, backend(t, "alive"))
-	h := mustHandler(t, router.NewLive(mustBuild(t, cfg)), "public")
+	h := mustHandler(t, newLive(mustBuild(t, cfg)), "public")
 
 	for i := range 4 {
 		if rec := get(h, "/"); rec.Code != http.StatusOK || rec.Body.String() != "alive" {
@@ -352,7 +342,7 @@ func TestBuildRetriesCanBeTurnedOff(t *testing.T) {
 	cfg := oneRoute(":8080", dead.URL)
 	cfg.Upstreams[0].Endpoints = append(cfg.Upstreams[0].Endpoints, backend(t, "alive"))
 	cfg.Upstreams[0].Retries.Attempts = 1
-	h := mustHandler(t, router.NewLive(mustBuild(t, cfg)), "public")
+	h := mustHandler(t, newLive(mustBuild(t, cfg)), "public")
 
 	if rec := get(h, "/"); rec.Code != http.StatusBadGateway {
 		t.Errorf("status = %d, want 502: with attempts 1 the dead endpoint's failure reaches the client", rec.Code)
@@ -376,9 +366,9 @@ func TestSwapClosesOldIdleConnections(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	cfg := oneRoute(":8080", srv.URL)
-	live := router.NewLive(mustBuild(t, cfg))
+	live := newLive(mustBuild(t, cfg))
 	get(mustHandler(t, live, "public"), "/") // leaves an idle keep-alive connection in the first snapshot
-	if err := live.Swap(mustBuild(t, cfg)); err != nil {
+	if err := live.swap(mustBuild(t, cfg)); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -389,16 +379,16 @@ func TestSwapClosesOldIdleConnections(t *testing.T) {
 }
 
 func TestHasDomain(t *testing.T) {
-	live := router.NewLive(mustBuild(t, oneRoute(":8080", backend(t, "a"))))
-	if !live.HasDomain("public", "api.example.com") || live.HasDomain("public", "other.example.com") {
+	live := newLive(mustBuild(t, oneRoute(":8080", backend(t, "a"))))
+	if !live.hasDomain("public", "api.example.com") || live.hasDomain("public", "other.example.com") {
 		t.Fatal("HasDomain disagrees with the configured domains")
 	}
 	more := oneRoute(":8080", backend(t, "a"))
 	more.Listeners[0].Hosts[0].Domains = append(more.Listeners[0].Hosts[0].Domains, "other.example.com")
-	if err := live.Swap(mustBuild(t, more)); err != nil {
+	if err := live.swap(mustBuild(t, more)); err != nil {
 		t.Fatal(err)
 	}
-	if !live.HasDomain("public", "other.example.com") {
+	if !live.hasDomain("public", "other.example.com") {
 		t.Error("HasDomain did not see the domain a reload added")
 	}
 }
@@ -406,7 +396,7 @@ func TestHasDomain(t *testing.T) {
 func TestBuildRejectsMissingCAFile(t *testing.T) {
 	cfg := oneRoute(":8080", backend(t, "a"))
 	cfg.Upstreams[0].TLS = &config.UpstreamTLS{CAFile: "/nonexistent/ca.pem"}
-	if _, err := router.Build(cfg, nil); err == nil || !strings.Contains(err.Error(), `upstream "up": tls:`) {
+	if _, err := buildSnapshot(cfg, nil); err == nil || !strings.Contains(err.Error(), `upstream "up": tls:`) {
 		t.Errorf("err = %v, want it to name upstream \"up\" tls", err)
 	}
 }
@@ -432,7 +422,7 @@ func (f filters) Create(h hook.Handle) hook.Filter { return f.make(h) }
 func (f filters) OnDestroy()                       { f.destroyed.Add(1) }
 
 type tagger struct {
-	hook.EmptyFilter
+	hook.PassThroughFilter
 	tag string
 }
 
@@ -466,7 +456,7 @@ func orderBackend(t *testing.T) string {
 func TestListenerHooksRunInOrder(t *testing.T) {
 	var d atomic.Int32
 	first, second := register(t, tagging("first", &d)), register(t, tagging("second", &d))
-	h := mustHandler(t, router.NewLive(mustBuild(t, withHooks(oneRoute(":8080", orderBackend(t)), first, second))), "public")
+	h := mustHandler(t, newLive(mustBuild(t, withHooks(oneRoute(":8080", orderBackend(t)), first, second))), "public")
 	if got := get(h, "/").Body.String(); got != "first,second" {
 		t.Errorf("upstream saw %q, want first,second", got)
 	}
@@ -490,20 +480,20 @@ func TestHooksRunBeforeRouting(t *testing.T) {
 	name := register(t, plugin(func(string, []byte) (hook.FilterFactory, error) {
 		return filters{destroyed: new(atomic.Int32), make: func(h hook.Handle) hook.Filter {
 			h.Request().URL.Path = "/b"
-			return hook.EmptyFilter{}
+			return hook.PassThroughFilter{}
 		}}, nil
 	}))
 	cfg := oneRoute(":8080", backend(t, "a"))
 	cfg.Upstreams = append(cfg.Upstreams, config.Upstream{Name: "b", Endpoints: []string{backend(t, "b")}})
 	cfg.Listeners[0].Hosts[0].Routes = []config.Route{{Prefix: "/b", Upstream: "b"}, {Prefix: "/", Upstream: "up"}}
-	h := mustHandler(t, router.NewLive(mustBuild(t, withHooks(cfg, name))), "public")
+	h := mustHandler(t, newLive(mustBuild(t, withHooks(cfg, name))), "public")
 	if got := get(h, "/").Body.String(); got != "b" {
 		t.Errorf("routed to %q, want b: hooks run before the route is chosen", got)
 	}
 }
 
 func TestUnknownHookIsRejected(t *testing.T) {
-	_, err := router.Build(withHooks(oneRoute(":8080", backend(t, "a")), "never-registered"), nil)
+	_, err := buildSnapshot(withHooks(oneRoute(":8080", backend(t, "a")), "never-registered"), nil)
 	if err == nil || !strings.Contains(err.Error(), `listener "public": hook 0 "never-registered": not registered`) {
 		t.Errorf("err = %v", err)
 	}
@@ -513,7 +503,7 @@ func TestFailedBuildDestroysCreatedFactories(t *testing.T) {
 	var d atomic.Int32
 	ok := register(t, tagging("ok", &d))
 	broken := register(t, plugin(func(string, []byte) (hook.FilterFactory, error) { return nil, errors.New("bad config") }))
-	_, err := router.Build(withHooks(oneRoute(":8080", backend(t, "a")), ok, broken), nil)
+	_, err := buildSnapshot(withHooks(oneRoute(":8080", backend(t, "a")), ok, broken), nil)
 	if err == nil || !strings.Contains(err.Error(), "bad config") || d.Load() != 1 {
 		t.Errorf("err = %v, destroyed %d; want the error and the earlier factory destroyed", err, d.Load())
 	}
@@ -522,8 +512,8 @@ func TestFailedBuildDestroysCreatedFactories(t *testing.T) {
 func TestReloadDestroysOldFactories(t *testing.T) {
 	var oldD, newD atomic.Int32
 	old, current := register(t, tagging("old", &oldD)), register(t, tagging("new", &newD))
-	live := router.NewLive(mustBuild(t, withHooks(oneRoute(":8080", orderBackend(t)), old)))
-	if err := live.Swap(mustBuild(t, withHooks(oneRoute(":8080", orderBackend(t)), current))); err != nil {
+	live := newLive(mustBuild(t, withHooks(oneRoute(":8080", orderBackend(t)), old)))
+	if err := live.swap(mustBuild(t, withHooks(oneRoute(":8080", orderBackend(t)), current))); err != nil {
 		t.Fatal(err)
 	}
 	if oldD.Load() != 1 || newD.Load() != 0 {
@@ -542,7 +532,7 @@ func TestFailedBuildDestroysOtherListenersFactories(t *testing.T) {
 	second := cfg.Listeners[0]
 	second.Name, second.Address, second.Hooks = "second", ":8081", []config.Hook{{Name: broken}}
 	cfg.Listeners = append(cfg.Listeners, second)
-	if _, err := router.Build(cfg, nil); err == nil || d.Load() != 1 {
+	if _, err := buildSnapshot(cfg, nil); err == nil || d.Load() != 1 {
 		t.Errorf("err = %v, destroyed %d; want the first listener's factory destroyed", err, d.Load())
 	}
 }
@@ -554,7 +544,7 @@ func TestBuildRoutesByMethod(t *testing.T) {
 		{Prefix: "/", Methods: []string{"POST"}, Upstream: "writes"},
 		{Prefix: "/", Upstream: "up"},
 	}
-	h := mustHandler(t, router.NewLive(mustBuild(t, cfg)), "public")
+	h := mustHandler(t, newLive(mustBuild(t, cfg)), "public")
 	post := httptest.NewRequest(http.MethodPost, "/", nil)
 	post.Host = "api.example.com"
 	rec := httptest.NewRecorder()
@@ -573,8 +563,8 @@ func TestDNSUpstreamServesEveryAddress(t *testing.T) {
 	_, port, _ := net.SplitHostPort(strings.TrimPrefix(backend(t, "a"), "http://"))
 	cfg := oneRoute(":8080", "http://localhost:"+port)
 	cfg.Upstreams[0].DNSRefresh = config.Duration(time.Second)
-	live := router.NewLive(mustBuild(t, cfg))
-	t.Cleanup(func() { live.Swap(mustBuild(t, oneRoute(":8080", backend(t, "b")))) })
+	live := newLive(mustBuild(t, cfg))
+	t.Cleanup(func() { live.swap(mustBuild(t, oneRoute(":8080", backend(t, "b")))) })
 	h := mustHandler(t, live, "public")
 	for range 4 {
 		if got := get(h, "/").Body.String(); got != "a" {
@@ -586,9 +576,9 @@ func TestDNSUpstreamServesEveryAddress(t *testing.T) {
 func TestRejectedSwapReleasesTheSnapshot(t *testing.T) {
 	var d atomic.Int32
 	name := register(t, tagging("x", &d))
-	live := router.NewLive(mustBuild(t, oneRoute(":8080", backend(t, "a"))))
+	live := newLive(mustBuild(t, oneRoute(":8080", backend(t, "a"))))
 	moved := withHooks(oneRoute(":9090", backend(t, "b")), name)
-	if err := live.Swap(mustBuild(t, moved)); err == nil {
+	if err := live.swap(mustBuild(t, moved)); err == nil {
 		t.Fatal("Swap accepted a changed listener address")
 	}
 	if d.Load() != 1 {
@@ -597,10 +587,10 @@ func TestRejectedSwapReleasesTheSnapshot(t *testing.T) {
 }
 
 func TestSwapRejectsAChangedProxyProtocol(t *testing.T) {
-	live := router.NewLive(mustBuild(t, oneRoute("127.0.0.1:8080", backend(t, "old"))))
+	live := newLive(mustBuild(t, oneRoute("127.0.0.1:8080", backend(t, "old"))))
 	redirected := oneRoute("127.0.0.1:8080", backend(t, "new"))
 	redirected.Listeners[0].ProxyProtocol = true
-	if err := live.Swap(mustBuild(t, redirected)); err == nil {
+	if err := live.swap(mustBuild(t, redirected)); err == nil {
 		t.Fatal("Swap accepted proxy_protocol turned on; it applies to the socket, at startup")
 	}
 }

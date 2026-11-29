@@ -17,9 +17,9 @@ func ends(t *testing.T) (near, far net.Conn) {
 }
 
 // run starts pipe and returns a channel with its counts once it returns.
-func run(client, up net.Conn) <-chan [2]int64 {
+func run(client, upstream net.Conn) <-chan [2]int64 {
 	done := make(chan [2]int64, 1)
-	go func() { s, r := pipe(client, up); done <- [2]int64{s, r} }()
+	go func() { s, r := pipe(client, upstream); done <- [2]int64{s, r} }()
 	return done
 }
 
@@ -59,7 +59,7 @@ func TestPipeCopiesBothWaysAndCounts(t *testing.T) {
 	}
 	up.Close() // the upstream is done
 	if n := wait(t, done); n != [2]int64{5, 6} {
-		t.Errorf("sent, received = %v, want 5, 6", n)
+		t.Errorf("toUpstream, toClient = %v, want 5, 6", n)
 	}
 }
 

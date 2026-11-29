@@ -52,18 +52,18 @@ func (f *fakeDNS) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, er
 
 // network maps fake addresses to local servers and counts dials to each.
 type network struct {
-	routes map[string]string // "10.0.0.1:80" -> a real local address
+	routes map[string]string // "10.0.0.1:80" -> a resolved local address
 	dials  sync.Map          // fake address -> *atomic.Int32
 }
 
 func (n *network) dial(ctx context.Context, proto, addr string) (net.Conn, error) {
 	c, _ := n.dials.LoadOrStore(addr, new(atomic.Int32))
 	c.(*atomic.Int32).Add(1)
-	real, ok := n.routes[addr]
+	resolved, ok := n.routes[addr]
 	if !ok {
 		return nil, errors.New("connection refused: " + addr)
 	}
-	return (&net.Dialer{}).DialContext(ctx, proto, real)
+	return (&net.Dialer{}).DialContext(ctx, proto, resolved)
 }
 
 func (n *network) dialed(addr string) int32 {

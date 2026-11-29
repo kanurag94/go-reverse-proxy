@@ -23,8 +23,11 @@ func roundTrip(t *testing.T, endpoint, target string) (in, out *http.Request) {
 		t.Fatal(err)
 	}
 	rec := &recorder{}
+	tr := &http.Transport{}
+	tr.RegisterProtocol("http", rec) // send requests to rec instead of the network
+	tr.RegisterProtocol("https", rec)
 	in = httptest.NewRequest(http.MethodGet, "http://client.example"+target, nil)
-	res, err := upstream.NewEndpoint(u, rec).RoundTrip(in)
+	res, err := upstream.NewEndpoint(u, tr).RoundTrip(in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +100,7 @@ func TestEndpointOverTheWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := httptest.NewRequest(http.MethodGet, "http://client.example/a%2Fb?x=1", nil)
-	res, err := upstream.NewEndpoint(u, srv.Client().Transport).RoundTrip(in)
+	res, err := upstream.NewEndpoint(u, srv.Client().Transport.(*http.Transport)).RoundTrip(in)
 	if err != nil {
 		t.Fatal(err)
 	}

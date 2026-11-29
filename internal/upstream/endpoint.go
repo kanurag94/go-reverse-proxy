@@ -9,17 +9,21 @@ import (
 )
 
 // Endpoint is one place an upstream's requests go. Its URL gives the Host header
-// and TLS name; addr, when set, is the address dialed instead of resolving it.
+// and the TLS server name. When addr is set, the endpoint dials it instead of
+// resolving the URL's host.
 type Endpoint struct {
-	url  *url.URL
-	addr string
-	base http.RoundTripper
+	url       *url.URL
+	addr      string
+	transport *http.Transport
 }
 
-func NewEndpoint(u *url.URL, base http.RoundTripper) *Endpoint {
-	return &Endpoint{url: u, base: base}
+// NewEndpoint returns an endpoint that sends requests to u through transport.
+func NewEndpoint(u *url.URL, transport *http.Transport) *Endpoint {
+	return &Endpoint{url: u, transport: transport}
 }
 
+// RoundTrip sends a copy of r to e's URL, with e's path and query joined in front
+// of r's, and returns the upstream's response.
 func (e *Endpoint) RoundTrip(r *http.Request) (*http.Response, error) {
 	out := r.Clone(r.Context())
 	out.URL.Scheme = e.url.Scheme
@@ -28,9 +32,11 @@ func (e *Endpoint) RoundTrip(r *http.Request) (*http.Response, error) {
 	out.URL.RawPath = strings.TrimSuffix(e.url.EscapedPath(), "/") + r.URL.EscapedPath()
 	out.URL.RawQuery = joinQuery(e.url.RawQuery, r.URL.RawQuery)
 	out.Host = ""
-	return e.base.RoundTrip(out)
+	return e.transport.RoundTrip(out)
 }
 
+// joinQuery returns the raw queries a and b joined with "&", or the non-empty one
+// alone if the other is empty.
 func joinQuery(a, b string) string {
 	if a == "" || b == "" {
 		return a + b
@@ -38,10 +44,15 @@ func joinQuery(a, b string) string {
 	return a + "&" + b
 }
 
-// At returns a copy of e that connects to ip. It gets a transport of its own, so
-// its connections are never shared with another address.
-func (e *Endpoint) At(ip string) *Endpoint {
-	tr := e.base.(*http.Transport).Clone()
+// CloseIdleConnections closes the idle connections of e's transport.
+func (e *Endpoint) CloseIdleConnections() {
+	e.transport.CloseIdleConnections()
+}
+
+// withAddress returns a copy of e that connects to ip. It gets a transport of its
+// own, so its connections are never shared with another address.
+func (e *Endpoint) withAddress(ip string) *Endpoint {
+	tr := e.transport.Clone()
 	addr := net.JoinHostPort(ip, port(e.url))
 	dial := tr.DialContext
 	if dial == nil {
@@ -50,18 +61,10 @@ func (e *Endpoint) At(ip string) *Endpoint {
 	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return dial(ctx, network, addr)
 	}
-	return &Endpoint{url: e.url, addr: addr, base: tr}
+	return &Endpoint{url: e.url, addr: addr, transport: tr}
 }
 
-// CloseIdleConnections closes the idle connections of e's transport.
-func (e *Endpoint) CloseIdleConnections() {
-	if tr, ok := e.base.(*http.Transport); ok {
-		tr.CloseIdleConnections()
-	}
-}
-
-func (e *Endpoint) key() string { return e.url.Host + "@" + e.addr }
-
+// port returns u's port, or the default port of its scheme.
 func port(u *url.URL) string {
 	if p := u.Port(); p != "" {
 		return p
@@ -71,3 +74,6 @@ func port(u *url.URL) string {
 	}
 	return "80"
 }
+
+// key identifies e within a pool by its URL's host and the address it dials.
+func (e *Endpoint) key() string { return e.url.Host + "@" + e.addr }

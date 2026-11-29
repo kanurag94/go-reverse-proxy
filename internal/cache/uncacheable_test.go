@@ -109,3 +109,24 @@ func TestOversizedResponseIsNotMarked(t *testing.T) {
 		t.Errorf("Cache-Status %q; want a plain miss: only the response's own headers make it uncacheable", cacheStatus(rec))
 	}
 }
+
+func TestHitForMissReplacesTheStoredResponse(t *testing.T) {
+	storable := true
+	h, clk, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if storable {
+			w.Header().Set("ETag", `"v1"`)
+			cacheable("old")(w, r)
+			return
+		}
+		notStorable(w, r)
+	})
+	do(h, http.MethodGet, "/a")
+	clk.add(60 * time.Second)
+	storable = false
+	do(h, http.MethodGet, "/a") // the resource is now uncacheable
+	clk.add(hitForMissFor)
+
+	if rec := do(h, http.MethodGet, "/a"); cacheStatus(rec) != "go-reverse-proxy; fwd=uri-miss" {
+		t.Errorf("Cache-Status %q; want a miss once the mark expires, not the old response back", cacheStatus(rec))
+	}
+}

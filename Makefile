@@ -1,6 +1,6 @@
 GO ?= go
 
-.PHONY: build test race vet fmt-check
+.PHONY: build test race vet lint fmt-check
 
 build:
 	$(GO) build -o bin/proxy ./cmd/proxy
@@ -13,6 +13,9 @@ race:
 
 vet:
 	$(GO) vet ./...
+
+lint:
+	$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...
 
 fmt-check:
 	@out="$$(gofmt -l .)"; \

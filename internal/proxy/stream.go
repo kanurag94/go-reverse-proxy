@@ -4,22 +4,34 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"sync"
 )
 
+// copyBufferSize is the size of the buffer a response body is copied through.
+const copyBufferSize = 32 << 10
+
+// copyBuffers holds the buffers copyBody uses, so that a busy proxy does not
+// allocate one for every response.
+var copyBuffers = sync.Pool{New: func() any { return new([copyBufferSize]byte) }}
+
+// copyBody copies res's body to w, flushing after each write when
+// flushEachWrite says so. It stops when the client goes away. If reading the
+// body fails, it aborts the response.
 func copyBody(w http.ResponseWriter, res *http.Response) {
 	rc := http.NewResponseController(w)
-	stream := isStream(res)
-	if stream {
-		rc.Flush() // send headers now; a client may wait long for the first event
+	flush := flushEachWrite(res)
+	if flush {
+		rc.Flush() // send the headers now, since the first event may be a long time coming
 	}
-	buf := make([]byte, 32<<10)
+	buf := copyBuffers.Get().(*[copyBufferSize]byte)
+	defer copyBuffers.Put(buf) // also when the copy aborts
 	for {
-		n, err := res.Body.Read(buf)
+		n, err := res.Body.Read(buf[:])
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return // the client is gone
 			}
-			if stream {
+			if flush {
 				rc.Flush()
 			}
 		}
@@ -34,7 +46,10 @@ func copyBody(w http.ResponseWriter, res *http.Response) {
 	}
 }
 
-func isStream(res *http.Response) bool {
+// flushEachWrite reports whether each chunk of res's body must reach the client
+// as soon as it arrives. That is so for server-sent events and for bodies of
+// unknown length.
+func flushEachWrite(res *http.Response) bool {
 	ct, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	return ct == "text/event-stream" || res.ContentLength == -1
 }

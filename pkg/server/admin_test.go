@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"context"
@@ -49,7 +49,7 @@ func TestAdminServesCacheStats(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, path) }()
+	go func() { done <- Run(ctx, path) }()
 	defer func() { cancel(); <-done }()
 
 	req, _ := http.NewRequest(http.MethodGet, "http://"+public+"/", nil)

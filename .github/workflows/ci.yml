@@ -18,5 +18,8 @@ jobs:
           cache: false
       - run: make fmt-check
       - run: make vet
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15.0
       - run: make race
       - run: make build

@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"encoding/json"
@@ -7,7 +7,8 @@ import (
 	"github.com/kanurag94/go-reverse-proxy/internal/cache"
 )
 
-// adminHandler serves the proxy's own endpoints: GET /stats reports the cache.
+// adminHandler returns the handler of the admin endpoint. GET /stats reports
+// store's statistics as JSON.
 func adminHandler(store *cache.Store) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {

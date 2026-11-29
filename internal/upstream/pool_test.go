@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kanurag94/go-reverse-proxy/pkg/config"
 )
 
 var (
@@ -21,9 +23,9 @@ var (
 	errReset   = errors.New("connection reset by peer")
 )
 
-// base stands in for the Transport: it records which host each request reached,
-// and fails or answers per host as the test says.
-type base struct {
+// fakeUpstream answers in place of the network: it records which host each
+// request reached, and fails or answers per host as the test says.
+type fakeUpstream struct {
 	mu       sync.Mutex
 	got      []string
 	bodies   map[string]string
@@ -33,7 +35,7 @@ type base struct {
 	status   map[string]int
 }
 
-func (b *base) RoundTrip(r *http.Request) (*http.Response, error) {
+func (b *fakeUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	host := r.URL.Host
@@ -63,13 +65,13 @@ func (b *base) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: code, Body: http.NoBody, Request: r}, nil
 }
 
-func (b *base) setFail(host string, fail bool) {
+func (b *fakeUpstream) setFail(host string, fail bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.fail[host] = fail
 }
 
-func (b *base) hosts() []string {
+func (b *fakeUpstream) hosts() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return slices.Clone(b.got)
@@ -92,19 +94,21 @@ func (c *clock) add(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
-func newTestPool(t *testing.T, policy string, health Health, hosts ...string) (*Pool, *base, *clock) {
+func newTestPool(t *testing.T, policy config.LBPolicy, health Health, hosts ...string) (*Pool, *fakeUpstream, *clock) {
 	t.Helper()
-	b := &base{
+	b := &fakeUpstream{
 		bodies: map[string]string{}, fail: map[string]bool{}, sendFail: map[string]bool{},
 		probe: map[string]bool{}, status: map[string]int{},
 	}
+	tr := &http.Transport{}
+	tr.RegisterProtocol("http", b) // every request goes to b instead of the network
 	var eps []*Endpoint
-	for _, h := range hosts {
-		u, err := url.Parse("http://" + h)
+	for _, host := range hosts {
+		u, err := url.Parse("http://" + host)
 		if err != nil {
 			t.Fatal(err)
 		}
-		eps = append(eps, NewEndpoint(u, b))
+		eps = append(eps, NewEndpoint(u, tr))
 	}
 	c := &clock{t: time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)}
 	p := NewPool(eps, policy, health, 1) // one attempt: these tests look at selection and health alone
@@ -112,7 +116,7 @@ func newTestPool(t *testing.T, policy string, health Health, hosts ...string) (*
 	return p, b, c
 }
 
-func send(p *Pool, ctx context.Context) error {
+func send(ctx context.Context, p *Pool) error {
 	res, err := p.RoundTrip(httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx))
 	if err == nil {
 		res.Body.Close()
@@ -122,11 +126,11 @@ func send(p *Pool, ctx context.Context) error {
 
 func sendN(p *Pool, n int) {
 	for range n {
-		send(p, context.Background())
+		send(context.Background(), p)
 	}
 }
 
-func assertHosts(t *testing.T, b *base, want ...string) {
+func assertHosts(t *testing.T, b *fakeUpstream, want ...string) {
 	t.Helper()
 	if got := b.hosts(); !slices.Equal(got, want) {
 		t.Errorf("requests went to %v, want %v", got, want)
@@ -153,8 +157,8 @@ func TestRoundRobinIsEvenUnderConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 	counts := map[string]int{}
-	for _, h := range b.hosts() {
-		counts[h]++
+	for _, host := range b.hosts() {
+		counts[host]++
 	}
 	if counts["a"] != 800 || counts["b"] != 800 || counts["c"] != 800 {
 		t.Errorf("counts = %v, want 800 each", counts)
@@ -170,7 +174,7 @@ func TestFailoverUsesPrimary(t *testing.T) {
 func TestFailoverEjectsAndRecovers(t *testing.T) {
 	p, b, clk := newTestPool(t, "failover", Health{}, "a", "b") // defaults: 1 failure, 10s
 	b.setFail("a", true)
-	if err := send(p, context.Background()); err == nil {
+	if err := send(context.Background(), p); err == nil {
 		t.Fatal("the failing request must still fail; retrying it is step 7")
 	}
 	sendN(p, 2)
@@ -209,7 +213,7 @@ func TestNotEjected(t *testing.T) {
 		p, b, _ := newTestPool(t, "failover", Health{}, "a", "b")
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		send(p, ctx)
+		send(ctx, p)
 		sendN(p, 1)
 		assertHosts(t, b, "a", "a")
 	})
@@ -242,14 +246,14 @@ func (c *clientBody) Close() error {
 	return nil
 }
 
-func retryPool(t *testing.T, attempts int, health Health, hosts ...string) (*Pool, *base) {
+func retryPool(t *testing.T, attempts int, health Health, hosts ...string) (*Pool, *fakeUpstream) {
 	t.Helper()
 	p, b, _ := newTestPool(t, "failover", health, hosts...)
 	p.attempts = attempts
 	return p, b
 }
 
-func roundTrip(p *Pool, ctx context.Context, method string, body *clientBody) (*http.Response, error) {
+func roundTrip(ctx context.Context, p *Pool, method string, body *clientBody) (*http.Response, error) {
 	r := httptest.NewRequest(method, "/", nil).WithContext(ctx)
 	if body != nil {
 		r.Body, r.ContentLength = body, int64(body.Len())
@@ -267,15 +271,15 @@ func TestRetriesWhenNothingWasSent(t *testing.T) {
 			p, b := retryPool(t, 2, Health{}, "a", "b")
 			b.fail["a"] = true
 			body := &clientBody{Reader: strings.NewReader("payload")}
-			if _, err := roundTrip(p, context.Background(), method, body); err != nil {
+			if _, err := roundTrip(context.Background(), p, method, body); err != nil {
 				t.Fatalf("err = %v, want the retry on b to succeed", err)
 			}
 			assertHosts(t, b, "a", "b")
 			if b.bodies["b"] != "payload" {
 				t.Errorf("b received body %q, want the whole body", b.bodies["b"])
 			}
-			if n := body.closes.Load(); n != 0 {
-				t.Errorf("client body closed %d times; a failed attempt must not close it", n)
+			if n := body.closes.Load(); n != 1 {
+				t.Errorf("client body closed %d times; want once, by the attempt that succeeded, not by the failed one", n)
 			}
 		})
 	}
@@ -301,7 +305,7 @@ func TestRetryAfterSending(t *testing.T) {
 			if tt.body != "" {
 				body = &clientBody{Reader: strings.NewReader(tt.body)}
 			}
-			_, err := roundTrip(p, context.Background(), tt.method, body)
+			_, err := roundTrip(context.Background(), p, tt.method, body)
 			if tt.retries {
 				assertHosts(t, b, "a", "b")
 				if err != nil {
@@ -320,14 +324,14 @@ func TestRetryAfterSending(t *testing.T) {
 func TestNoRetryOnceBodyWasRead(t *testing.T) {
 	p, b := retryPool(t, 2, Health{}, "a", "b")
 	b.probe["a"] = true
-	roundTrip(p, context.Background(), http.MethodPost, &clientBody{Reader: strings.NewReader("payload")})
+	roundTrip(context.Background(), p, http.MethodPost, &clientBody{Reader: strings.NewReader("payload")})
 	assertHosts(t, b, "a")
 }
 
 func TestNoRetryOnResponse(t *testing.T) {
 	p, b := retryPool(t, 2, Health{}, "a", "b")
 	b.status["a"] = http.StatusInternalServerError
-	res, err := roundTrip(p, context.Background(), http.MethodGet, nil)
+	res, err := roundTrip(context.Background(), p, http.MethodGet, nil)
 	if err != nil || res.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("got %v, %v; want the 500 passed through", res, err)
 	}
@@ -338,7 +342,7 @@ func TestNoRetryWhenClientCancelled(t *testing.T) {
 	p, b := retryPool(t, 2, Health{}, "a", "b")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	roundTrip(p, ctx, http.MethodGet, nil)
+	roundTrip(ctx, p, http.MethodGet, nil)
 	assertHosts(t, b, "a")
 }
 
@@ -353,10 +357,10 @@ func TestAttempts(t *testing.T) {
 	}
 	for _, tt := range tests {
 		p, b := retryPool(t, tt.attempts, Health{}, "a", "b", "c")
-		for _, h := range []string{"a", "b", "c"} {
-			b.fail[h] = true
+		for _, host := range []string{"a", "b", "c"} {
+			b.fail[host] = true
 		}
-		if _, err := roundTrip(p, context.Background(), http.MethodGet, nil); !errors.Is(err, errRefused) {
+		if _, err := roundTrip(context.Background(), p, http.MethodGet, nil); !errors.Is(err, errRefused) {
 			t.Errorf("attempts %d: err = %v, want the last attempt's error", tt.attempts, err)
 		}
 		assertHosts(t, b, tt.want...)
@@ -366,7 +370,7 @@ func TestAttempts(t *testing.T) {
 func TestRetrySkipsTriedEndpoint(t *testing.T) {
 	p, b := retryPool(t, 2, Health{MaxFailures: 3}, "a", "b") // a stays healthy after one failure
 	b.fail["a"] = true
-	roundTrip(p, context.Background(), http.MethodGet, nil)
+	roundTrip(context.Background(), p, http.MethodGet, nil)
 	assertHosts(t, b, "a", "b")
 }
 
@@ -374,7 +378,7 @@ func TestFinalFailureClosesClientBody(t *testing.T) {
 	p, b := retryPool(t, 2, Health{}, "a", "b")
 	b.fail["a"], b.fail["b"] = true, true
 	body := &clientBody{Reader: strings.NewReader("payload")}
-	roundTrip(p, context.Background(), http.MethodPost, body)
+	roundTrip(context.Background(), p, http.MethodPost, body)
 	if n := body.closes.Load(); n != 1 {
 		t.Errorf("client body closed %d times, want once after the last attempt failed", n)
 	}
@@ -384,7 +388,24 @@ func TestDefaultAttemptsIsTwo(t *testing.T) {
 	p, b, _ := newTestPool(t, "failover", Health{}, "a", "b")
 	p.attempts = NewPool(nil, "", Health{}, 0).attempts
 	b.fail["a"] = true
-	if _, err := roundTrip(p, context.Background(), http.MethodGet, nil); err != nil {
+	if _, err := roundTrip(context.Background(), p, http.MethodGet, nil); err != nil {
 		t.Errorf("err = %v: by default one retry should reach b", err)
+	}
+}
+
+func TestWinningAttemptClosesTheClientBodyOnce(t *testing.T) {
+	for _, transportFirst := range []bool{true, false} {
+		client := &clientBody{Reader: strings.NewReader("payload")}
+		attempt := newSharedBody(client).forAttempt()
+		if transportFirst {
+			attempt.Close() // the transport finished sending before the response came back
+			attempt.win()
+		} else {
+			attempt.win() // the response came back while the body was still being sent
+			attempt.Close()
+		}
+		if n := client.closes.Load(); n != 1 {
+			t.Errorf("transport first %v: client body closed %d times, want once", transportFirst, n)
+		}
 	}
 }

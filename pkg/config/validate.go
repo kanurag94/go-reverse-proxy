@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -12,7 +11,8 @@ import (
 	"time"
 )
 
-// Validate reports the first problem in c, naming where it is.
+// Validate reports the first problem in c, naming where it is. It returns nil
+// if c is valid.
 func (c *Config) Validate() error {
 	if len(c.Listeners) == 0 {
 		return errors.New("no listeners")
@@ -30,22 +30,24 @@ func (c *Config) Validate() error {
 		upstreams[u.Name] = true
 	}
 	names := make(map[string]bool)
-	addrs := make(map[string]string)
+	addresses := make(map[string]string) // listener name by socketAddress
 	for i, l := range c.Listeners {
-		if err := checkListener(l, names, addrs, upstreams); err != nil {
+		if err := checkListener(l, names, addresses, upstreams); err != nil {
 			return fmt.Errorf("listener %s: %w", label(l.Name, i), err)
 		}
 		names[l.Name] = true
-		addrs[l.Address] = l.Name
+		addresses[socketAddress(l.Address)] = l.Name
 	}
 	if c.Admin != nil {
-		if err := checkAdmin(*c.Admin, addrs); err != nil {
+		if err := checkAdmin(*c.Admin, addresses); err != nil {
 			return fmt.Errorf("admin: %w", err)
 		}
 	}
 	return nil
 }
 
+// label returns how an error names the i'th item of a list. It returns the
+// item's quoted name, or its index when it has none.
 func label(name string, i int) string {
 	if name == "" {
 		return strconv.Itoa(i)
@@ -53,31 +55,37 @@ func label(name string, i int) string {
 	return strconv.Quote(name)
 }
 
-func checkUpstream(u Upstream, seen map[string]bool) error {
+// checkCache reports a problem with the store's sizes.
+func checkCache(c Cache) error {
+	switch {
+	case c.MaxSize < 0:
+		return errors.New("max_size must not be negative")
+	case c.MaxResponseSize < 0:
+		return errors.New("max_response_size must not be negative")
+	}
+	return nil
+}
+
+// checkUpstream reports a problem with u, given the names of the upstreams
+// before it.
+func checkUpstream(u Upstream, names map[string]bool) error {
 	switch {
 	case u.Name == "":
 		return errors.New("empty name")
-	case seen[u.Name]:
+	case names[u.Name]:
 		return errors.New("duplicate name")
-	case u.Policy != "" && u.Policy != "round_robin" && u.Policy != "failover":
-		return fmt.Errorf("unknown policy %q", u.Policy)
+	case u.LBPolicy != "" && u.LBPolicy != RoundRobin && u.LBPolicy != Failover:
+		return fmt.Errorf("unknown lb_policy %q", u.LBPolicy)
 	case len(u.Endpoints) == 0:
 		return errors.New("no endpoints")
 	}
 	for i, e := range u.Endpoints {
-		if err := checkEndpoint(e); err != nil {
+		if err := checkEndpoint(e, u.H2C); err != nil {
 			return fmt.Errorf("endpoint %d: %w", i, err)
 		}
 	}
 	if d := time.Duration(u.DNSRefresh); d != 0 && d < time.Second {
 		return errors.New("dns_refresh must be at least 1s")
-	}
-	if u.H2C {
-		for i, e := range u.Endpoints {
-			if ep, _ := url.Parse(e); ep.Scheme == "https" {
-				return fmt.Errorf("h2c: endpoint %d is https; h2c is for http:// endpoints", i)
-			}
-		}
 	}
 	if err := checkHealth(u.Health); err != nil {
 		return fmt.Errorf("health: %w", err)
@@ -101,67 +109,12 @@ func checkUpstream(u Upstream, seen map[string]bool) error {
 	return nil
 }
 
-func checkHealth(h Health) error {
-	switch {
-	case h.MaxFailures < 0:
-		return errors.New("max_failures must not be negative")
-	case h.EjectDuration < 0:
-		return errors.New("eject_duration must not be negative")
-	}
-	return nil
-}
-
-func checkTimeouts(t Timeouts) error {
-	switch {
-	case t.Connect < 0:
-		return errors.New("connect must not be negative")
-	case t.ResponseHeader < 0:
-		return errors.New("response_header must not be negative")
-	}
-	return nil
-}
-
-// checkAdmin keeps the admin endpoints on loopback: its stats name every host and upstream.
-func checkAdmin(a Admin, listeners map[string]string) error {
-	if _, _, err := net.SplitHostPort(a.Address); err != nil {
-		return fmt.Errorf("address %q: %w", a.Address, err)
-	}
-	if !loopback(a.Address) {
-		return errors.New("address must be loopback")
-	}
-	if l, ok := listeners[a.Address]; ok {
-		return fmt.Errorf("address %q already used by listener %q", a.Address, l)
-	}
-	return nil
-}
-
-func checkCache(c Cache) error {
-	switch {
-	case c.MaxSize < 0:
-		return errors.New("max_size must not be negative")
-	case c.MaxResponseSize < 0:
-		return errors.New("max_response_size must not be negative")
-	}
-	return nil
-}
-
-// checkHeaderName rejects names that could never match a request header,
-// which would silently disable the protection they were configured for.
-func checkHeaderName(h string) error {
-	switch {
-	case h == "":
-		return errors.New("empty")
-	case strings.ContainsAny(h, " \t:"):
-		return fmt.Errorf("invalid name %q", h)
-	}
-	return nil
-}
-
-func checkEndpoint(raw string) error {
+// checkEndpoint reports a problem with the endpoint URL raw, which must be
+// http:// when the upstream speaks h2c.
+func checkEndpoint(raw string, h2c bool) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		var ue *url.Error
-		if errors.As(err, &ue) {
+		if ue, ok := errors.AsType[*url.Error](err); ok {
 			err = ue.Err // url.Error repeats the whole URL, which may contain credentials
 		}
 		return fmt.Errorf("invalid URL: %w", err)
@@ -175,11 +128,37 @@ func checkEndpoint(raw string) error {
 		return errors.New("must not contain user info")
 	case u.Fragment != "":
 		return errors.New("must not have a fragment")
+	case h2c && u.Scheme != "http":
+		return errors.New("h2c: must be http://")
 	}
 	return nil
 }
 
-func checkListener(l Listener, names map[string]bool, addrs map[string]string, upstreams map[string]bool) error {
+// checkHealth reports a problem with passive health checking's settings.
+func checkHealth(h Health) error {
+	switch {
+	case h.MaxFailures < 0:
+		return errors.New("max_failures must not be negative")
+	case h.EjectDuration < 0:
+		return errors.New("eject_duration must not be negative")
+	}
+	return nil
+}
+
+// checkTimeouts reports a problem with an upstream's timeouts.
+func checkTimeouts(t Timeouts) error {
+	switch {
+	case t.Connect < 0:
+		return errors.New("connect must not be negative")
+	case t.ResponseHeader < 0:
+		return errors.New("response_header must not be negative")
+	}
+	return nil
+}
+
+// checkListener reports a problem with l, given the names and addresses of the
+// listeners before it and the names of the upstreams.
+func checkListener(l Listener, names map[string]bool, addresses map[string]string, upstreams map[string]bool) error {
 	switch {
 	case l.Name == "":
 		return errors.New("empty name")
@@ -189,44 +168,14 @@ func checkListener(l Listener, names map[string]bool, addrs map[string]string, u
 	if _, _, err := net.SplitHostPort(l.Address); err != nil {
 		return fmt.Errorf("address %q: %w", l.Address, err)
 	}
-	if other, ok := addrs[l.Address]; ok {
+	if other, ok := addresses[socketAddress(l.Address)]; ok {
 		return fmt.Errorf("address %q already used by listener %q", l.Address, other)
 	}
-	for i, cert := range l.TLS {
-		if cert.CertFile == "" || cert.KeyFile == "" {
-			return fmt.Errorf("tls %d: cert_file and key_file are required", i)
-		}
+	if err := checkMode(l); err != nil {
+		return err
 	}
-	if l.Bump != nil {
-		switch {
-		case len(l.TLS) > 0:
-			return errors.New("bump and tls are exclusive")
-		case l.Bump.CADir == "":
-			return errors.New("bump: ca_dir is required")
-		}
-	}
-	if l.Connect {
-		switch {
-		case len(l.TLS) > 0:
-			return errors.New("connect and tls are exclusive")
-		case l.ProxyProtocol:
-			return errors.New("connect and proxy_protocol are exclusive")
-		case !loopback(l.Address):
-			return errors.New("connect: address must be loopback")
-		}
-	}
-	if l.ProxyProtocol && !loopback(l.Address) {
-		return errors.New("proxy_protocol: address must be loopback") // the header is trusted as sent
-	}
-	hooks := make(map[string]bool)
-	for i, h := range l.Hooks {
-		switch {
-		case h.Name == "":
-			return fmt.Errorf("hook %d: empty name", i)
-		case hooks[h.Name]:
-			return fmt.Errorf("hook %d: %q listed twice", i, h.Name)
-		}
-		hooks[h.Name] = true
+	if err := checkHooks(l.Hooks); err != nil {
+		return err
 	}
 	if len(l.Hosts) == 0 {
 		return errors.New("no hosts")
@@ -242,6 +191,55 @@ func checkListener(l Listener, names map[string]bool, addrs map[string]string, u
 	return nil
 }
 
+// checkMode reports a problem with how l accepts connections: TLS, bump,
+// CONNECT and the PROXY protocol.
+func checkMode(l Listener) error {
+	for i, cert := range l.TLS {
+		if cert.CertFile == "" || cert.KeyFile == "" {
+			return fmt.Errorf("tls %d: cert_file and key_file are required", i)
+		}
+	}
+	if l.Bump != nil {
+		switch {
+		case len(l.TLS) > 0:
+			return errors.New("bump and tls are mutually exclusive")
+		case l.Bump.CADir == "":
+			return errors.New("bump: ca_dir is required")
+		}
+	}
+	if l.Connect {
+		switch {
+		case len(l.TLS) > 0:
+			return errors.New("connect and tls are mutually exclusive")
+		case l.ProxyProtocol:
+			return errors.New("connect and proxy_protocol are mutually exclusive")
+		case !loopback(l.Address):
+			return errors.New("connect: address must be loopback")
+		}
+	}
+	if l.ProxyProtocol && !loopback(l.Address) {
+		return errors.New("proxy_protocol: address must be loopback") // the header is trusted as sent
+	}
+	return nil
+}
+
+// checkHooks reports a problem with a listener's hooks list.
+func checkHooks(hooks []Hook) error {
+	names := make(map[string]bool)
+	for i, h := range hooks {
+		switch {
+		case h.Name == "":
+			return fmt.Errorf("hook %d: empty name", i)
+		case names[h.Name]:
+			return fmt.Errorf("hook %d: duplicate name %q", i, h.Name)
+		}
+		names[h.Name] = true
+	}
+	return nil
+}
+
+// checkHost reports a problem with h, given the names of the hosts before it,
+// the host each domain before it belongs to, and the names of the upstreams.
 func checkHost(h Host, names map[string]bool, domains map[string]string, upstreams map[string]bool) error {
 	switch {
 	case h.Name == "":
@@ -276,6 +274,8 @@ func checkHost(h Host, names map[string]bool, domains map[string]string, upstrea
 	return nil
 }
 
+// checkRoute reports a problem with r, given the routes before it in its host,
+// which must not leave it unreachable.
 func checkRoute(r Route, earlier []Route, upstreams map[string]bool) error {
 	switch {
 	case !strings.HasPrefix(r.Prefix, "/"):
@@ -286,14 +286,14 @@ func checkRoute(r Route, earlier []Route, upstreams map[string]bool) error {
 		return fmt.Errorf("unknown upstream %q", r.Upstream)
 	}
 	for _, m := range r.Methods {
-		if m == "" || m != strings.ToUpper(m) {
+		switch {
+		case m == "":
+			return errors.New("empty method")
+		case m != strings.ToUpper(m):
 			return fmt.Errorf("method %q must be uppercase", m)
 		}
 	}
 	for i, h := range r.Headers {
-		if h.Name == "" {
-			return fmt.Errorf("header %d: empty name", i)
-		}
 		if err := checkHeaderName(h.Name); err != nil {
 			return fmt.Errorf("header %d: %w", i, err)
 		}
@@ -306,8 +306,8 @@ func checkRoute(r Route, earlier []Route, upstreams map[string]bool) error {
 	return nil
 }
 
-// acceptsAll reports whether e accepts every request r does: e allows all of r's
-// methods (or any method), and r requires each header e requires.
+// acceptsAll reports whether e accepts every request r does. That holds when e
+// allows all of r's methods, or any method, and r requires each header e requires.
 func acceptsAll(e, r Route) bool {
 	if len(e.Methods) > 0 && (len(r.Methods) == 0 || !subset(r.Methods, e.Methods)) {
 		return false
@@ -320,23 +320,54 @@ func acceptsAll(e, r Route) bool {
 	return true
 }
 
-// implies reports whether every request meeting m also meets o.
-func (m HeaderMatch) implies(o HeaderMatch) bool {
-	return http.CanonicalHeaderKey(m.Name) == http.CanonicalHeaderKey(o.Name) && (o.Value == "" || o.Value == m.Value)
-}
-
+// subset reports whether every element of a is in b.
 func subset(a, b []string) bool {
 	return !slices.ContainsFunc(a, func(s string) bool { return !slices.Contains(b, s) })
 }
 
-// Covers reports whether prefix matches path on a segment boundary:
-// "/v1" covers "/v1" and "/v1/chat" but not "/v10".
-func Covers(prefix, path string) bool {
-	return prefix == "/" || path == prefix || strings.HasPrefix(path, prefix+"/")
+// checkHeaderName reports a problem with a header name. It rejects names that
+// could never match a request header, which would silently disable the
+// protection they were configured for.
+func checkHeaderName(name string) error {
+	switch {
+	case name == "":
+		return errors.New("empty name")
+	case strings.ContainsAny(name, " \t:"):
+		return fmt.Errorf("invalid name %q", name)
+	}
+	return nil
 }
 
+// checkAdmin reports a problem with a, given the listener name at each socket
+// address. The admin endpoint must be on loopback, because its stats name every
+// host and upstream, and must not share a listener's address.
+func checkAdmin(a Admin, listeners map[string]string) error {
+	if _, _, err := net.SplitHostPort(a.Address); err != nil {
+		return fmt.Errorf("address %q: %w", a.Address, err)
+	}
+	if !loopback(a.Address) {
+		return errors.New("address must be loopback")
+	}
+	if l, ok := listeners[socketAddress(a.Address)]; ok {
+		return fmt.Errorf("address %q already used by listener %q", a.Address, l)
+	}
+	return nil
+}
+
+// loopback reports whether the host:port addr is on a loopback interface.
 func loopback(addr string) bool {
 	host, _, _ := net.SplitHostPort(addr)
 	ip := net.ParseIP(host)
 	return host == "localhost" || ip != nil && ip.IsLoopback()
+}
+
+// socketAddress returns the host:port addr with every spelling of "all
+// interfaces" written the same way, so two spellings of one socket compare equal.
+func socketAddress(addr string) string {
+	host, port, _ := net.SplitHostPort(addr)
+	switch host {
+	case "", "0.0.0.0", "::":
+		host = ""
+	}
+	return net.JoinHostPort(host, port)
 }

@@ -1,27 +1,21 @@
-// Package cache stores shareable upstream responses in memory (RFC 9111) and
-// serves repeats from it, letting one request fetch for all its concurrent twins.
+// Package cache is an HTTP cache for one upstream (RFC 9111). It answers
+// requests from stored responses when it may, asks the upstream whether a stale
+// one changed, and lets concurrent requests for the same response share one fetch.
 package cache
 
 import (
 	"context"
-	"fmt"
-	"maps"
 	"net/http"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 )
 
-const name = "go-reverse-proxy" // our identifier in Cache-Status (RFC 9211)
+// hitForMissFor is how long a variant whose response could not be stored is
+// fetched without waiting on other requests for it, like Varnish's hit-for-miss.
+const hitForMissFor = 2 * time.Minute
 
-// uncacheableFor is how long a URL whose response could not be stored is fetched
-// without waiting on other requests for it, as Varnish's hit-for-miss does.
-const uncacheableFor = 2 * time.Minute
-
-const uncacheable = "uri-miss; detail=uncacheable" // the Cache-Status reason while the mark lasts
-
-// Handler serves cached responses for one upstream, and fetches through next otherwise.
+// Handler caches the responses of the handler it wraps, which reaches one upstream.
 type Handler struct {
 	next     http.Handler
 	store    *Store
@@ -31,298 +25,279 @@ type Handler struct {
 	now      func() time.Time
 }
 
-// New caches next's responses in store under upstream's name. Responses to
-// requests carrying any of privateHeaders are stored only when marked shareable.
+// forward is what is known about a request that goes to the upstream.
+type forward struct {
+	key      string
+	reason   fwdReason // why it is forwarded, for Cache-Status and the counters
+	mayStore bool      // whether its response may be stored
+	stored   *response // the stored response it may revalidate, or nil
+	flight   *flight   // the fetch it leads, if any, released once nothing will be stored
+}
+
+// New returns a Handler that caches next's responses in store, under upstream's
+// name. Responses to requests carrying any of privateHeaders are stored only when
+// the upstream marks them shareable.
 func New(next http.Handler, store *Store, upstream string, privateHeaders []string) *Handler {
 	return &Handler{
-		next: next, store: store, flights: &group{inflight: make(map[string]*flight)},
-		upstream: upstream, policy: newPolicy(privateHeaders), now: time.Now,
+		next:     next,
+		store:    store,
+		flights:  &group{inflight: make(map[string]*flight)},
+		upstream: upstream,
+		policy:   newPolicy(privateHeaders),
+		now:      time.Now,
 	}
 }
 
+// ServeHTTP answers r and counts what happened to it.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.count(h.serve(w, r))
+}
+
+// serve answers r from the store or from the upstream, and returns what happened.
+func (h *Handler) serve(w http.ResponseWriter, r *http.Request) outcome {
 	key := h.key(r)
-	use, store := requestPolicy(r)
-	if !use {
-		reason := "bypass"
-		if store {
-			reason = "request"
-		}
-		h.count(h.fetch(w, r, key, reason, store, nil, nil))
-		return
+	now := h.now()
+	mayUse, mayStore := requestPolicy(r)
+	if !mayUse {
+		return h.fetch(w, r, forward{key: key, reason: bypassOrRequest(mayStore), mayStore: mayStore}, now)
 	}
 
-	// 1. A fresh copy is stored, or a stale one we may serve while it is refreshed: serve it.
-	served, stale, reason := h.serveFresh(w, r, key)
-	if served {
-		return
+	stored, found := h.lookup(key, r, now)
+	if out, served := h.serveFromStore(w, r, key, stored, found, now); served {
+		return out
+	}
+	if found == lookupHitForMiss {
+		// Its last response could not be stored, so waiting on another fetch is no use.
+		return h.fetch(w, r, forward{key: key, reason: fwdHitForMiss, mayStore: mayStore}, now)
 	}
 
-	// 2. Its last response could not be stored: waiting on another request is no use.
-	if reason == uncacheable {
-		h.count(h.fetch(w, r, key, reason, store, nil, nil))
-		return
-	}
-
-	// 3. Another request is already fetching it: wait for that, then look again.
 	f, leader := h.flights.join(key)
 	if !leader {
 		f.wait(r.Context())
-		h.count("coalesced")
-		if served, stale, reason = h.serveFresh(w, r, key); !served {
-			h.count(h.fetch(w, r, key, reason, store, stale, nil))
+		h.count(outcomeCoalesced)
+		now = h.now()
+		stored, found = h.lookup(key, r, now)
+		if out, served := h.serveFromStore(w, r, key, stored, found, now); served {
+			return out
 		}
-		return
+		return h.fetchOrRevalidate(w, r, forward{key: key, reason: found.fwd(), mayStore: mayStore, stored: stored})
 	}
-
-	// 4. Fetch it ourselves; requests that arrive meanwhile wait for us.
-	release := func() { h.flights.release(key, f) }
-	defer release() // after fetch has stored the response, and also if the upstream aborts
-	h.count(h.fetch(w, r, key, reason, store, stale, release))
+	defer f.release()
+	return h.fetchOrRevalidate(w, r, forward{key: key, reason: found.fwd(), mayStore: mayStore, stored: stored, flight: f})
 }
 
-// count adds one to this upstream's outcome in the store's stats.
-func (h *Handler) count(outcome string) {
-	h.store.count(h.upstream, outcome)
+// key returns the cache key of r: the upstream's name, the host, and the path
+// and query. The upstream's name is included so that a reload that moves a route
+// never serves another upstream's responses, and the host because one upstream
+// can serve several hosts.
+func (h *Handler) key(r *http.Request) string {
+	return h.upstream + " " + r.Host + r.URL.RequestURI()
 }
 
-// serveFresh answers from the store if it holds a fresh copy for r, or a stale
-// one that may be served while it is refreshed in the background. Otherwise it
-// returns the stale copy, if any, and the Cache-Status reason it could not.
-func (h *Handler) serveFresh(w http.ResponseWriter, r *http.Request, key string) (served bool, stale *entry, reason string) {
-	now := h.now()
-	e, reason := h.lookup(key, r, now)
+// bypassOrRequest returns why a request that may not use the store is forwarded:
+// because it can never be served from a cache, or because its client asked for
+// a new response, which may still be stored.
+func bypassOrRequest(mayStore bool) fwdReason {
+	if mayStore {
+		return fwdRequest
+	}
+	return fwdBypass
+}
+
+// lookup returns the response stored for r under key and what was found. It
+// returns a nil response unless the result is lookupFresh or lookupStale.
+func (h *Handler) lookup(key string, r *http.Request, now time.Time) (*response, lookupResult) {
+	e := h.store.get(key)
+	if e == nil {
+		return nil, lookupURIMiss
+	}
+	variant := variantKey(e.varyOn, r.Header)
+	if until, marked := e.hitForMiss[variant]; marked && now.Before(until) {
+		return nil, lookupHitForMiss
+	}
+	resp := e.variants[variant]
 	switch {
-	case reason == "":
-		h.count("hit")
-	case reason == "stale" && e.staleFor(now) < whileRevalidate(e.header):
-		h.count("stale-while-revalidate")
-		h.refreshInBackground(r, key, e)
-	default:
-		return false, e, reason
+	case resp == nil && e.varyOn != nil:
+		return nil, lookupVaryMiss
+	case resp == nil:
+		return nil, lookupURIMiss
+	case !resp.fresh(now):
+		return resp, lookupStale
 	}
-	serveHit(w, r, e, now)
-	return true, nil, ""
+	return resp, lookupFresh
 }
 
-// refreshInBackground fetches key again for later requests, unless a fetch for it
-// is already under way. It outlives r's client, and is a GET even for a HEAD, so
-// that what it stores has a body.
-func (h *Handler) refreshInBackground(r *http.Request, key string, stale *entry) {
+// serveFromStore answers r with stored if stored is fresh, or if it is stale but
+// within its stale-while-revalidate window. In the second case it also starts a
+// background revalidation. It returns what happened and true, or an empty
+// outcome and false if it did not answer.
+func (h *Handler) serveFromStore(w http.ResponseWriter, r *http.Request, key string, stored *response, found lookupResult, now time.Time) (outcome, bool) {
+	switch {
+	case found == lookupFresh:
+		writeStored(w, r, stored, now, hitStatus(stored.ttl(now)))
+		return outcomeHit, true
+	case found == lookupStale && stored.withinStaleWhileRevalidate(now):
+		h.revalidateInBackground(r, key, stored)
+		writeStored(w, r, stored, now, hitStatus(stored.ttl(now)))
+		return outcomeStaleWhileRevalidate, true
+	}
+	return "", false
+}
+
+// writeStored answers r from stored, setting Age as of now and adding
+// cacheStatus. It sends a 304 when stored is a 2xx the client already has, only
+// the headers for a HEAD, and the full response otherwise.
+func writeStored(w http.ResponseWriter, r *http.Request, stored *response, now time.Time, cacheStatus string) {
+	status, header, body := stored.status, stored.header, stored.body
+	if stored.status/100 == 2 && notModified(r.Header, stored.header) {
+		status, header, body = http.StatusNotModified, notModifiedHeader(stored.header), nil
+	}
+	if r.Method == http.MethodHead {
+		body = nil
+	}
+
+	out := w.Header()
+	for name, values := range header {
+		out[name] = slices.Clone(values) // a later layer may append, which must not change the stored response
+	}
+	out.Set("Age", strconv.Itoa(int(stored.age(now).Seconds())))
+	out.Add("Cache-Status", cacheStatus)
+	w.WriteHeader(status)
+	if len(body) > 0 {
+		w.Write(body)
+	}
+}
+
+// notModifiedHeader returns the fields of stored that a 304 repeats (RFC 9110 §15.4.5).
+func notModifiedHeader(stored http.Header) http.Header {
+	hdr := make(http.Header)
+	for _, name := range []string{"Cache-Control", "Content-Location", "Date", "ETag", "Expires", "Last-Modified", "Vary"} {
+		for _, v := range stored.Values(name) {
+			hdr.Add(name, v)
+		}
+	}
+	return hdr
+}
+
+// fetchOrRevalidate forwards r to the upstream. It revalidates fw.stored when it
+// has a validator or may stand in for an upstream failure, and fetches afresh
+// otherwise. It returns what happened.
+func (h *Handler) fetchOrRevalidate(w http.ResponseWriter, r *http.Request, fw forward) outcome {
+	now := h.now() // taken before forwarding, so an Age counted from it never under-reports
+	if fw.stored != nil && (hasValidator(fw.stored.header) || fw.stored.withinStaleIfError(now)) {
+		return h.revalidate(w, r, fw, now)
+	}
+	return h.fetch(w, r, fw, now)
+}
+
+// fetch forwards r to the upstream and streams the response to the client,
+// keeping a copy to store. It returns what happened.
+func (h *Handler) fetch(w http.ResponseWriter, r *http.Request, fw forward, now time.Time) outcome {
+	c := h.newCapture(w, r, fw, now)
+	h.next.ServeHTTP(c, r)
+	return h.storeResponse(c, r, fw, now)
+}
+
+// revalidate forwards r to the upstream, made conditional on fw.stored's
+// validators when it has any (RFC 9111 §4.3.1). The stored response answers the
+// client instead of the upstream's when the upstream says it has not changed, or
+// when the upstream fails within the stored response's stale-if-error window.
+// After a 304 the freshened response replaces the stored one, or the variant is
+// removed if it is no longer storable. Otherwise the upstream's response streams
+// to the client and is stored as in fetch. It returns what happened.
+func (h *Handler) revalidate(w http.ResponseWriter, r *http.Request, fw forward, now time.Time) outcome {
+	cond, conditional := conditionalRequest(r, fw.stored)
+	mayServeStaleOnError := fw.stored.withinStaleIfError(now)
+	rw := &revalidationWriter{
+		next: h.newCapture(w, r, fw, now),
+		held: make(http.Header),
+		useStored: func(code int) bool {
+			return conditional && code == http.StatusNotModified || mayServeStaleOnError && upstreamFailed(code)
+		},
+	}
+	h.next.ServeHTTP(rw, cond)
+	rw.implicitHeader() // an upstream that wrote nothing still sent a 200, with the headers it set
+
+	switch {
+	case !rw.usedStored:
+		return h.storeResponse(rw.next, r, fw, now)
+	case rw.code == http.StatusNotModified:
+		freshened := fw.stored.freshen(rw.held, now)
+		if h.policy.storable(r.Header, freshened.status, freshened.header, now) {
+			h.store.update(fw.key, func(e *entry) *entry { return e.withVariant(freshened, r.Header) })
+		} else {
+			h.store.update(fw.key, func(e *entry) *entry { return e.withoutVariant(r.Header) })
+		}
+		writeStored(w, r, freshened, now, fwdStatus(fw.reason, http.StatusNotModified))
+		return outcomeRevalidated
+	default:
+		writeStored(w, r, fw.stored, now, fwdStatus(fw.reason, rw.code))
+		return outcomeStaleIfError
+	}
+}
+
+// newCapture returns the writer that passes the upstream's response to w while
+// keeping a copy, if fw allows storing it.
+func (h *Handler) newCapture(w http.ResponseWriter, r *http.Request, fw forward, now time.Time) *capture {
+	c := &capture{
+		ResponseWriter: w,
+		cacheStatus:    fwdStatus(fw.reason, 0),
+		limit:          h.store.objectLimit(),
+		flight:         fw.flight,
+	}
+	if fw.mayStore {
+		c.checkStorable = func(code int, hdr http.Header) bool { return h.policy.storable(r.Header, code, hdr, now) }
+	}
+	return c
+}
+
+// storeResponse finishes a forwarded request once its response has been sent. A
+// successful unsafe request invalidates what is stored for the key (RFC 9111 §4.4).
+// A complete, storable response is stored; one whose headers forbid storing it
+// marks its variant hit-for-miss. It returns what happened to the request.
+func (h *Handler) storeResponse(c *capture, r *http.Request, fw forward, now time.Time) outcome {
+	c.implicitHeader() // an upstream that wrote nothing still sent a 200
+	if !isSafe(r.Method) && c.code >= 200 && c.code < 400 {
+		h.store.delete(fw.key)
+	}
+	refusedByHeaders := fw.mayStore && !c.storable && cacheableStatus[c.code]
+	if resp := c.response(now); resp != nil {
+		h.store.update(fw.key, func(e *entry) *entry { return e.withVariant(resp, r.Header) })
+		h.count(outcomeStored)
+	} else if refusedByHeaders {
+		until := now.Add(hitForMissFor)
+		h.store.update(fw.key, func(e *entry) *entry { return e.withHitForMiss(c.header, r.Header, until) })
+	}
+	return fw.reason.outcome()
+}
+
+// revalidateInBackground revalidates stored for later requests, unless a fetch for
+// key is already under way or stored has been replaced meanwhile. It outlives r's
+// client, and is a GET even for a HEAD, so that what it stores has a body.
+func (h *Handler) revalidateInBackground(r *http.Request, key string, stored *response) {
 	f, started := h.flights.start(key)
 	if !started {
 		return
 	}
-	if e, _ := h.find(key, r.Header); e != stale { // refreshed between our lookup and now
-		h.flights.release(key, f)
+	if current, _ := h.lookup(key, r, h.now()); current != stored {
+		f.release()
 		return
 	}
 	bg := r.Clone(context.WithoutCancel(r.Context()))
 	bg.Method = http.MethodGet
 	go func() {
-		defer h.flights.release(key, f)
-		h.fetch(discard{make(http.Header)}, bg, key, "stale", true, stale, nil)
-		h.count("refresh")
+		defer f.release()
+		h.fetchOrRevalidate(discard{make(http.Header)}, bg, forward{key: key, reason: fwdStale, mayStore: true, stored: stored, flight: f})
+		h.count(outcomeRevalidatedInBackground)
 	}()
 }
 
-// discard takes a background refresh's response: nobody waits for it.
-type discard struct{ header http.Header }
-
-func (d discard) Header() http.Header       { return d.header }
-func (discard) Write(b []byte) (int, error) { return len(b), nil }
-func (discard) WriteHeader(int)             {}
-
-// fetch forwards r upstream, streaming the response to the client while keeping
-// a copy, and stores it if it may. With a stale copy that has validators it asks
-// only whether that copy changed, and the copy answers the client instead when
-// the upstream says it has not, or fails while the copy may cover for it.
-// onGiveUp is told once nothing will be stored. It returns the outcome to count.
-func (h *Handler) fetch(w http.ResponseWriter, r *http.Request, key, reason string, store bool, stale *entry, onGiveUp func()) (outcome string) {
-	now := h.now() // before forwarding: an Age counted from here never under-reports
-	c := &capture{ResponseWriter: w, cacheStatus: name + "; fwd=" + reason, limit: h.store.maxObject, onGiveUp: onGiveUp}
-	if store {
-		c.freshness = func(code int, hdr http.Header) (time.Duration, bool) {
-			return h.policy.freshFor(r.Header, code, hdr, now)
-		}
-	}
-	out, asked := r, conditional(r, stale)
-	if asked != nil {
-		out = asked
-	}
-	onError := stale != nil && stale.staleFor(now) < ifError(stale.header)
-	if asked != nil || onError {
-		c.pending = make(http.Header)
-		c.standsIn = func(code int) bool {
-			return asked != nil && code == http.StatusNotModified || onError && failed(code)
-		}
-	}
-	h.next.ServeHTTP(c, out)
-	if c.stoodIn {
-		if c.code == http.StatusNotModified {
-			h.refresh(w, r, key, stale, c.header, now)
-			return "revalidated"
-		}
-		writeEntry(w, r, stale, now, fmt.Sprintf("%s; fwd=stale; fwd-status=%d", name, c.code))
-		return "stale-if-error"
-	}
-	c.implicitHeader() // a handler that wrote nothing still sent a response
-
-	if !isSafe(r.Method) && c.code >= 200 && c.code < 400 {
-		h.store.delete(key) // RFC 9111 §4.4: a successful unsafe request may have changed the resource
-	}
-	if e := c.entry(now, r.Header); e != nil {
-		h.put(key, e)
-		h.count("stored")
-	} else if c.refused && cacheableStatus[c.code] {
-		// It could have been stored, but its headers forbid it: remember that.
-		h.put(key, &entry{uncacheable: true, storedAt: now, vary: varyValues(varyNames(c.header), r.Header)})
-	}
-	if reason == uncacheable {
-		return "uncacheable"
-	}
-	return reason
+// count adds one to this upstream's count of out.
+func (h *Handler) count(out outcome) {
+	h.store.count(h.upstream, out)
 }
 
-// refresh serves stale as the 304 that revalidated it describes it, and keeps it
-// for as long as that 304 allows (RFC 9111 §4.3.4).
-func (h *Handler) refresh(w http.ResponseWriter, r *http.Request, key string, stale *entry, notModified http.Header, now time.Time) {
-	e := stale.updated(notModified, now)
-	var keep bool
-	e.freshFor, keep = h.policy.freshFor(r.Header, e.status, e.header, now)
-	if keep {
-		h.put(key, e)
-	} else {
-		h.drop(key, r.Header)
-	}
-	writeEntry(w, r, e, now, name+"; fwd=stale; fwd-status=304")
-}
-
-// conditional returns r asking the upstream only whether e changed (RFC 9111 §4.3.1),
-// or nil when there is no e or it has no validator to ask with.
-func conditional(r *http.Request, e *entry) *http.Request {
-	if e == nil {
-		return nil
-	}
-	etag, modified := e.header.Get("ETag"), e.header.Get("Last-Modified")
-	if etag == "" && modified == "" {
-		return nil
-	}
-	c := r.Clone(r.Context())
-	c.Header.Del("If-None-Match") // the client's would outrank our If-Modified-Since
-	if etag != "" {
-		c.Header.Set("If-None-Match", etag)
-	}
-	if modified != "" {
-		c.Header.Set("If-Modified-Since", modified)
-	}
-	return c
-}
-
-// put stores e for key. A response that varies is stored as its variant of key,
-// found through an index at key naming the request headers it varies on.
-func (h *Handler) put(key string, e *entry) {
-	if len(e.vary) == 0 {
-		h.store.put(key, e)
-		return
-	}
-	names := slices.Sorted(maps.Keys(e.vary))
-	index := h.store.get(key)
-	if index == nil || !slices.Equal(index.varyOn, names) {
-		index = &entry{varyOn: names, generation: h.store.generations.Add(1)}
-		h.store.put(key, index)
-	}
-	h.store.put(variantKey(key, index, e.vary), e)
-}
-
-// find returns the entry stored for a request with header req under key,
-// following key's index to the request's variant when its responses vary.
-func (h *Handler) find(key string, req http.Header) (e *entry, varies bool) {
-	e = h.store.get(key)
-	if e == nil || e.varyOn == nil {
-		return e, false
-	}
-	return h.store.get(variantKey(key, e, varyValues(e.varyOn, req))), true
-}
-
-// drop removes what is stored for a request with header req under key.
-func (h *Handler) drop(key string, req http.Header) {
-	if index := h.store.get(key); index != nil && index.varyOn != nil {
-		key = variantKey(key, index, varyValues(index.varyOn, req))
-	}
-	h.store.delete(key)
-}
-
-// variantKey names key's variant for the request values in vary. The index's
-// generation is part of it: once an index is gone, its variants are never found
-// again, even by a new index for the same headers.
-func variantKey(key string, index *entry, vary http.Header) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s\n%d", key, index.generation)
-	for _, name := range slices.Sorted(maps.Keys(vary)) {
-		fmt.Fprintf(&b, "\n%s=%q", name, vary[name])
-	}
-	return b.String()
-}
-
-// key names a response by upstream, so a reload that moves a route never serves
-// another upstream's content, and by host, since one upstream can serve several.
-func (h *Handler) key(r *http.Request) string {
-	return h.upstream + " " + r.Host + r.URL.RequestURI()
-}
-
-// lookup returns the entry stored for r and, unless it is fresh, the Cache-Status
-// reason not to serve it: a stale entry is returned, to revalidate.
-func (h *Handler) lookup(key string, r *http.Request, now time.Time) (*entry, string) {
-	e, varies := h.find(key, r.Header)
-	switch {
-	case e == nil && varies:
-		return nil, "vary-miss"
-	case e == nil:
-		return nil, "uri-miss"
-	case e.uncacheable && now.Sub(e.storedAt) < uncacheableFor:
-		return nil, uncacheable
-	case e.uncacheable:
-		return nil, "uri-miss"
-	case now.Sub(e.storedAt) >= e.freshFor:
-		return e, "stale"
-	}
-	return e, ""
-}
-
-// staleFor is how long past fresh e is at now.
-func (e *entry) staleFor(now time.Time) time.Duration {
-	return now.Sub(e.storedAt) - e.freshFor
-}
-
-// updated returns a copy of e as revalidated at now by a 304 with header h: h's
-// fields replace e's, except Content-Length, which is the 304's own (RFC 9111 §3.2).
-// The age restarts from the 304's.
-func (e *entry) updated(h http.Header, now time.Time) *entry {
-	u := *e
-	u.header = e.header.Clone()
-	u.header.Del("Age")
-	for k, vs := range h {
-		if k != "Content-Length" {
-			u.header[k] = slices.Clone(vs)
-		}
-	}
-	u.storedAt, u.initialAge = now, initialAge(h)
-	return &u
-}
-
-// varyValues records the request's values of the headers named in Vary.
-func varyValues(names []string, req http.Header) http.Header {
-	if len(names) == 0 {
-		return nil
-	}
-	v := make(http.Header, len(names))
-	for _, n := range names {
-		v[n] = slices.Clone(req[n])
-	}
-	return v
-}
-
+// isSafe reports whether method leaves the resource unchanged (RFC 9110 §9.2.1).
 func isSafe(method string) bool {
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
@@ -331,44 +306,15 @@ func isSafe(method string) bool {
 	return false
 }
 
-func serveHit(w http.ResponseWriter, r *http.Request, e *entry, now time.Time) {
-	ttl := e.freshFor - now.Sub(e.storedAt)
-	writeEntry(w, r, e, now, fmt.Sprintf("%s; hit; ttl=%d", name, int(ttl.Seconds())))
-}
+// discard is the response writer of a background revalidation, which has no
+// client to answer.
+type discard struct{ header http.Header }
 
-// notModifiedFields are the stored fields a 304 repeats (RFC 9110 §15.4.5).
-var notModifiedFields = []string{"Cache-Control", "Content-Location", "Date", "Etag", "Expires", "Last-Modified", "Vary"}
+// Header returns the header map the upstream writes into.
+func (d discard) Header() http.Header { return d.header }
 
-// writeEntry answers r from e, with its Age at now and cacheStatus.
-func writeEntry(w http.ResponseWriter, r *http.Request, e *entry, now time.Time, cacheStatus string) {
-	status, header, body := e.status, e.header, e.body
-	if e.status/100 == 2 && unchanged(r.Header, e.header) {
-		// The client already has this version: tell it so, without the body.
-		status, header, body = http.StatusNotModified, only(e.header, notModifiedFields), nil
-	}
-	if r.Method == http.MethodHead {
-		body = nil
-	}
+// Write discards b and reports it all written.
+func (discard) Write(b []byte) (int, error) { return len(b), nil }
 
-	h := w.Header()
-	for k, vs := range header {
-		h[k] = slices.Clone(vs) // a later layer may append; never share the stored slices
-	}
-	h.Set("Age", strconv.Itoa(int((e.initialAge + now.Sub(e.storedAt)).Seconds())))
-	h.Add("Cache-Status", cacheStatus)
-	w.WriteHeader(status)
-	if len(body) > 0 {
-		w.Write(body)
-	}
-}
-
-// only returns the fields of h named in names.
-func only(h http.Header, names []string) http.Header {
-	kept := make(http.Header)
-	for _, n := range names {
-		if vs, ok := h[n]; ok {
-			kept[n] = vs
-		}
-	}
-	return kept
-}
+// WriteHeader does nothing.
+func (discard) WriteHeader(int) {}

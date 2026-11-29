@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"io"
@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kanurag94/go-reverse-proxy/internal/router"
+	"github.com/kanurag94/go-reverse-proxy/internal/accesslog"
 	"github.com/kanurag94/go-reverse-proxy/pkg/config"
 )
 
@@ -18,18 +18,19 @@ func h2cClient() *http.Client {
 	return &http.Client{Transport: &http.Transport{Protocols: p}, Timeout: 5 * time.Second}
 }
 
-// serveListener serves l as run does and returns its address.
-func serveListener(t *testing.T, l config.Listener, live *router.Live, h http.Handler) string {
+// serveListener serves l with handler h as Run does, and returns its address.
+func serveListener(t *testing.T, l config.Listener, live *live, h http.Handler) string {
 	t.Helper()
-	srv := httpServer(h)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sockets, err := listen(l, ln, live, srv)
+	bumps := func(name string) bool { return live.hasDomain(l.Name, name) }
+	sockets, h, err := socketsFor(l, ln, accesslog.New(h), bumps)
 	if err != nil {
 		t.Fatal(err)
 	}
+	srv := newHTTPServer(h)
 	for _, s := range sockets {
 		go srv.Serve(s)
 	}
@@ -67,12 +68,12 @@ func TestH2CThroughTheProxyKeepsTrailers(t *testing.T) {
 	l := config.Listener{Name: "grpc", Address: "127.0.0.1:0",
 		Hosts: []config.Host{{Name: "svc", Domains: []string{"127.0.0.1"}, Routes: []config.Route{{Prefix: "/", Upstream: "svc"}}}}}
 	cfg := &config.Config{Listeners: []config.Listener{l}, Upstreams: []config.Upstream{{Name: "svc", Endpoints: []string{backend.URL}, H2C: true}}}
-	snap, err := router.Build(cfg, nil)
+	snap, err := buildSnapshot(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	live := router.NewLive(snap)
-	h, _ := live.Handler(l.Name)
+	live := newLive(snap)
+	h, _ := live.handler(l.Name)
 	url := "http://" + serveListener(t, l, live, h)
 
 	res, err := h2cClient().Get(url + "/svc.Echo/Call")
